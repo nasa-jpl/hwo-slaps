@@ -46,8 +46,13 @@ for kernel in obs.psfs.kernels:
 ```
 
 The kernel identity gives the **sample** spacing. The observation and PSF
-provider expose the **detector** pixel scale. A saved fine observation can be
-inspected and plotted. Both nonlinear fitting entry points reject it.
+provider expose the **detector** pixel scale. For fine kernels, read
+`kernel.stage` to check whether the response includes the pixel integral
+(`effective`) or still needs it (`optical`). The separate `kind: effective`
+in `kernel.source` denotes a weighted combination of wavelengths at either stage.
+
+A saved fine observation can be inspected and plotted. Both nonlinear
+fitting entry points reject it.
 
 ## What a forecast file records
 

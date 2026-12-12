@@ -91,9 +91,25 @@ psf:
 `detector_oversampling`
 : Quadrature samples per detector pixel side. For fine rendering, choose a multiple
   of the rendering factor. HCIPy supplies focal power before the detector integral.
-  HWO-SLAPS collects it into centred optical cells, splitting a quadrature cell
-  equally along each axis where its centre lies exactly on a cell boundary.
-  At even factors the outermost optical cells are half covered along that axis.
+  HWO-SLAPS collects it into centred optical cells. At even factors the
+  outermost cells are half covered along each axis.
+
+  To check convergence, hold the rendering factor and ray sampling fixed.
+  Increase `detector_oversampling` until the forecast changes by less than
+  your error budget. Use the same converged setting when comparing native
+  and fine rendering.
+
+  At even factors, prefer even multiples of the factor (for example, 8 then 16
+  at factor 4). An odd multiple places samples on cell boundaries. Splitting
+  their power equally gives trapezoidal quadrature in the interior instead of
+  midpoint quadrature. For a smooth PSF both errors decrease roughly as the
+  square of the sample spacing. The leading trapezoidal error is twice as
+  large and has the opposite sign.
+
+  In a synthetic test with $\lambda/D$ near one detector pixel and a rendering
+  factor of 4, the relative $L^2$ errors in the kernel were 3.3%, 0.41% and
+  0.10% at 4, 8 and 16 samples per pixel side, respectively, compared with
+  96 samples. Check the PSF and the science result for your own setup.
 
 `kernel_shape`
 : The size of the kernel in detector pixels. Larger kernels capture more of the PSF
