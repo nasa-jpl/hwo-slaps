@@ -19,6 +19,48 @@ normalized to unit sum. With `normalize: false` it is used as it is, and must al
 to one within 10⁻¹⁰. Add `file_sha256` to make
 HWO-SLAPS check the file's hash before reading it, so a changed file is caught.
 
+## Fine PSF files
+
+With [fine rendering](observations.md#convolve-before-integrating), set the file
+spacing to the detector pixel scale divided by the rendering factor $f$.
+For example, a 0.1 arcsec pixel and $f=4$ require these settings for a file of
+optical cell powers.
+
+```yaml
+psf:
+  truth: {kind: fine_kernel, path: truth.npy, pixel_scale_arcsec: 0.025,
+          stage: optical_power, centre: symmetric, normalize: false}
+```
+
+Choose the stage from the physical meaning of the file.
+
+| `stage` | Supplied value | Detector readout |
+|---|---|---|
+| `optical_intensity` | Intensity per square arcsec, sampled at cell centres | Multiply by the cell area once, convolve, then sum receiving cells |
+| `optical_power` | Power in each optical cell | Convolve, then sum receiving cells |
+| `effective` | Fraction of an emitter's light collected by a detector pixel at this offset | Evaluate the convolved table at receiving pixel centres |
+
+The required `centre: symmetric` places zero offset at the array's geometric
+centre. The PSF itself can be asymmetric. Both optical dimensions must be odd.
+Effective arrays need at least $f$ samples on each axis and the same parity as $f$.
+At even $f$ the relative offsets from an emitting cell to a receiving pixel centre
+are half-integer multiples of the sample spacing. Supply an even array tabulated
+at those offsets. HWO-SLAPS preserves file orientation, with increasing row index
+toward detector −*y*, and uses no interpolation or extrapolation.
+
+The default `normalize: true` normalizes optical power on the supplied support.
+For an effective table $E$, each strided set `E[a::f, b::f]` covers the receiving
+pixels for one emitting phase. Each set needs positive flux and is normalized
+separately. With `normalize: false`, each required sum must already be one within
+$10^{-10}$. All samples must be finite, real and non-negative. No operation can
+recover the missing phase information from a native `kernel` stamp.
+
+Use `fine_kernel_cube` for a single NPZ containing `kernels` of shape
+`(n, ny, nx)` and `wavelengths_m` of shape `(n,)`. The same conventions apply at
+every node. Each group uses its own photon weights from the bandpass and spectrum.
+Both fine file kinds are available for truth and model. A model may use a
+different stage or footprint at the same spacing.
+
 ## Optical PSFs
 
 An optical PSF is computed from a telescope pupil with HCIPy. This is the HWO
@@ -47,7 +89,27 @@ psf:
   convergence as you increase the pupil resolution.
 
 `detector_oversampling`
-: Sub-samples per detector pixel used to integrate the PSF over each pixel.
+: Quadrature samples per detector pixel side. For fine rendering, choose a multiple
+  of the rendering factor. HCIPy supplies focal power before the detector integral.
+  HWO-SLAPS collects it into centred optical cells. At even factors the
+  outermost cells are half covered along each axis.
+
+  To check convergence, hold the rendering factor and ray sampling fixed.
+  Increase `detector_oversampling` until the forecast changes by less than
+  your error budget. Use the same converged setting when comparing native
+  and fine rendering.
+
+  At even factors, prefer even multiples of the factor (for example, 8 then 16
+  at factor 4). An odd multiple places samples on cell boundaries. Splitting
+  their power equally gives trapezoidal quadrature in the interior instead of
+  midpoint quadrature. For a smooth PSF both errors decrease roughly as the
+  square of the sample spacing. The leading trapezoidal error is twice as
+  large and has the opposite sign.
+
+  In a synthetic test with $\lambda/D$ near one detector pixel and a rendering
+  factor of 4, the relative $L^2$ errors in the kernel were 3.3%, 0.41% and
+  0.10% at 4, 8 and 16 samples per pixel side, respectively, compared with
+  96 samples. Check the PSF and the science result for your own setup.
 
 `kernel_shape`
 : The size of the kernel in detector pixels. Larger kernels capture more of the PSF
@@ -106,6 +168,7 @@ order (`prior: {power_law: ...}`). See the
 |---|---|
 | `matched` | The truth PSF (the default) |
 | `kernel` | A different kernel file |
+| `fine_kernel`, `fine_kernel_cube` | A different finely sampled response, for fine rendering |
 | `optical` | A separately described optical system |
 | `wavefront` | The truth optics with replaced (`wavefront`) or added (`offset`) wavefront coefficients |
 | `knowledge_error` | The truth optics plus a wavefront error drawn from a prior at a given RMS |

@@ -12,7 +12,7 @@ from ..scene.image_source import frozen_value
 from ..optics.kernels import KernelBinding
 from ..optics.chromatic import NoSpectralResponse, SpectralWeights, effective_kernel, sed_weights
 from ..optics.optical_psf import OpticalPSF, OpticalSpec
-from ..optics.providers import KernelFileSpec, ModelPSF, PSFProvider, build_model_psf, build_psf_provider
+from ..optics.providers import KernelCubePSF, KernelFileSpec, ModelPSF, PSFProvider, build_model_psf, build_psf_provider
 from ..spectra.bandpass import Bandpass
 from ..spectra.sed import SED, build_sed
 from ..spectra.photometry import effective_wavelength_m
@@ -101,7 +101,8 @@ def truth_provider(config: EngineConfig, *, bandpass: Bandpass | None = None) ->
         keywords["wavelengths_m"] = bandpass.nodes(spec.wavelength_samples)
     elif not isinstance(spec, (OpticalSpec, KernelFileSpec)) and bandpass is not None:
         keywords["bandpass_support_m"] = bandpass.support_m
-    return build_psf_provider(spec, pixel_scale_arcsec=config.scene.grid.pixel_scale_arcsec, **keywords)
+    return build_psf_provider(spec, pixel_scale_arcsec=config.scene.grid.pixel_scale_arcsec,
+                              factor=config.observation.rendering.factor, **keywords)
 
 
 def validate_loaded_psf_files(provider: PSFProvider, binding: KernelBinding, manifest: Mapping[str, str]) -> None:
@@ -212,6 +213,8 @@ def bind_psfs(config: EngineConfig, scene: SceneSpec, instrument: Instrument, *,
     seds = _captured_seds(scene, loaded_seds)
     bound_truth = _bind_provider(truth, scene, instrument, loaded_seds=seds)
     model = build_model_psf(config.psf.model, truth, pixel_scale_arcsec=scene.grid.pixel_scale_arcsec)
+    if isinstance(model.provider, KernelCubePSF) and instrument.bandpass is not None and model.relation != "matched":
+        model.provider.validate_bandpass_support(instrument.bandpass.support_m)
     bound_model = bound_truth if model.relation == "matched" else _bind_provider(
         model.provider, scene, instrument, loaded_seds=seds,
         monochromatic=model.relation == "monochromatic", wavelength_nm=model.wavelength_nm)

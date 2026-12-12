@@ -89,6 +89,7 @@ Each command writes `observation.npz`, `effective_config.yaml`, `provenance.json
 | `exposure`, `grid`, `psfs` | The exposure, pixel grid and PSF kernels used |
 | `photometry` | How magnitudes became detected rates, when the configuration uses them |
 | `sampling` | The pixel sampling diagnostic, described below |
+| `geometry` | The fine rendering grid and pointing, or `None` for native observations |
 | `config_digest` | The digest of the configuration |
 
 An expected observation can draw noisy copies of itself:
@@ -125,12 +126,51 @@ print(prepared.observation.photometry.to_mapping())
 
 ## Pixel sampling
 
-HWO-SLAPS evaluates light on an oversampled grid, bins it to native pixels, and then
-convolves it with a pixel-integrated PSF. This is a discrete approximation: the kernel
-does not also average over the emitting pixel's area. Real light is rendered outside
-the detector, then convolved and cropped to the requested pixels. A forecast preparation
-uses the largest support per axis across its truth, model and light-group kernels;
-a standalone simulation needs the truth support. `observation.sampling` reports the relative
+By default HWO-SLAPS averages the light rays in each detector pixel and convolves
+those averages with a pixel-integrated PSF. This **native** approximation loses the
+locations of the rays within a pixel. It remains the default for existing files.
+
+### Convolve before integrating
+
+For an undersampled image, select **fine** rendering and supply
+[optical or finely tabulated PSFs](psfs.md#fine-psf-files). For example, the
+following settings keep 0.025 arcsec cells through convolution on a detector
+with 0.1 arcsec pixels.
+
+```yaml
+scene:
+  grid: {shape: [19, 22], pixel_scale_arcsec: 0.1, over_sample_size: 8}
+observation:
+  rendering: {kind: fine, factor: 4, phase_yx: [0.25, 0.75]}
+```
+
+- `over_sample_size` counts light rays along each side of a **detector** pixel.
+  It must be a multiple of `factor`. Here each of the 4 × 4 cells averages 2 × 2 rays.
+- `factor` sets the number of convolution cells per pixel side, at least two.
+  With one ray per cell the calculation keeps each ray through the optical response.
+- `phase_yx` gives the sky position of the detector centre in detector pixels.
+  It defaults to zero. This example moves the detector by +0.025 arcsec in *y*
+  and +0.075 arcsec in *x*. Row zero has the largest *y*. The lens, source and halo
+  coordinates stay fixed on the sky. Fractional offsets move the ray grid directly.
+
+`observe()` inherits the prepared scene's pointing and rejects conflicting
+geometry. Use `observation.pixel_centres_yx()` for the corresponding sky
+coordinates in arcsec. Forecast masks and selection apertures use these same centres.
+
+Both paths render real exterior light, convolve, and crop to the requested detector.
+Forecasts and fine simulations pad each axis using the largest footprint across
+truth, model and light groups. A standalone native simulation needs only the truth PSF.
+The output arrays, gain, sky and read noise always refer to detector pixels.
+
+Fine rendering supports simulations and reference or JAX forecasts with NFW and
+TNFW halos, including ordinary isothermal main lenses. PointMass and SIS
+perturbations require native adaptive integrals. Nonlinear fits require native
+observations and models. The [worked example](../examples/fine_rendering.md)
+compares both sampling choices on the same detector.
+
+### Sampling diagnostic
+
+`observation.sampling` reports the relative
 variation of light within a pixel, for each light group (each light
 component with its own spectrum, or all the light of a plane when no spectra are set):
 
@@ -144,11 +184,9 @@ detector-only sample power, including an exterior component whose PSF contribute
 inside the detector. `None` survives noise draws and saved observations as JSON `null`.
 The diagnostic does not assess exterior emitting pixels.
 
-In the tests that calibrated this diagnostic, values below 0.063 kept the error in the
-subhalo signal information below one percent. HWO-SLAPS does not enforce a limit.
-For larger values, or a new kind of scene, compare with an independent response
-reference at the same physical detector geometry before relying on the result.
-Increasing light oversampling alone cannot remove the native convolution approximation;
-convolution before final detector integration requires a separate renderer capability.
-The minimal example uses coarse pixels on
-purpose; the HWO reference has a value of about 0.024.
+In the native calibration tests, values below 0.063 kept the error in subhalo signal
+information below one percent. The diagnostic retains the same definition on a fine
+grid. Its native calibration provides no accuracy bound for fine rendering. Check
+convergence by varying ray sampling, convolution spacing and PSF support separately
+at fixed detector geometry. The minimal example uses coarse pixels on purpose.
+The HWO reference has a value of about 0.024.

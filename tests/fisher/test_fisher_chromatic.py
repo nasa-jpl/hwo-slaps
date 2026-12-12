@@ -94,9 +94,13 @@ def test_single_node_chromatic_forecast_equals_monochromatic_forecast(minimal_ma
 
 @pytest.mark.parametrize("relation",["matched","knowledge_error"])
 @pytest.mark.parametrize("device",["cpu",pytest.param("gpu",marks=pytest.mark.xtx_gpu)])
-def test_chromatic_jax_engine_matches_reference(minimal_mapping,relation,device):
+@pytest.mark.parametrize("fine", [False, True])
+def test_chromatic_jax_engine_matches_reference(minimal_mapping,relation,device,fine):
     from hwoslaps.fisher.api import Execution,forecast,prepare_forecast
     mapping=chromatic_mapping(minimal_mapping,relation=relation)
+    if fine:
+        mapping["observation"]["rendering"] = {"kind": "fine", "factor": 2, "phase_yx": [.25, .5]}
+        mapping["psf"]["truth"]["detector_oversampling"] = 4
     with prepare_forecast(mapping) as reference,prepare_forecast(mapping,execution=Execution(engine="jax")) as jax:
         if device=="gpu":assert jax.engine.describe()["device"].startswith("cuda")
         actual=forecast(jax,masses_msun=[1.e8]);expected=forecast(reference,masses_msun=[1.e8])
@@ -108,14 +112,55 @@ def test_chromatic_jax_engine_matches_reference(minimal_mapping,relation,device)
             else:np.testing.assert_allclose(left,right,rtol=1.e-6,atol=0.)
 
 
+def test_fine_chromatic_hcipy_cubes_preserve_orientation_binding_and_archives(minimal_mapping, tmp_path):
+    from hwoslaps import load_observation, prepare_forecast, save_observation
+    from hwoslaps.optics.providers import build_psf_provider
+
+    m = chromatic_mapping(minimal_mapping, count=3)
+    m["scene"]["grid"]["over_sample_size"] = 3
+    m["observation"]["rendering"] = {"kind": "fine", "factor": 3}
+    m["psf"]["truth"].update(kernel_shape=[7, 9], wavefront={"zernikes": {7: 12., 8: 5.}})
+    m["forecast"]["nuisances"] = {"fixed": ["*"]}
+    with prepare_forecast(m) as p:
+        provider = p.psfs.truth
+        native = build_psf_provider(p.config.psf.truth, pixel_scale_arcsec=.05,
+                                    wavelengths_m=provider.wavelengths_m)
+        stack = np.stack([k.kernel for k in provider.kernels()])
+        assert stack.shape == (3, 21, 27)
+        assert np.linalg.norm(stack - stack[:, ::-1]) > .01
+        for cells, stamp in zip(stack, native.kernels(), strict=True):
+            np.testing.assert_allclose(cells.reshape(7, 3, 9, 3).sum(axis=(1, 3)), stamp.kernel,
+                                       rtol=2e-12, atol=2e-13)
+        path = tmp_path / "cube.npz"
+        np.savez(path, kernels=stack, wavelengths_m=provider.wavelengths_m)
+        cube = {"kind": "fine_kernel_cube", "stage": "optical_power", "centre": "symmetric",
+                "path": str(path), "normalize": False, "pixel_scale_arcsec": .05 / 3}
+        m["psf"] = {"truth": cube, "model": cube}
+        with prepare_forecast(m) as q:
+            assert len(q.psfs.truth_kernels.kernels) == 3
+            np.testing.assert_array_equal(q.mean_truth_adu, p.mean_truth_adu)
+            np.testing.assert_array_equal(q.mean_model_adu, p.mean_truth_adu)
+            loaded = load_observation(save_observation(q.observation, tmp_path / "data.npz"))
+            assert loaded.psfs.to_mapping() == q.psfs.truth_kernels.to_mapping()
+            assert loaded.psfs.kernels[0].stage == "optical"
+            assert len(loaded.psfs.kernels[0].source["nodes"]) == 3
+            np.savez(path, kernels=stack[:, ::-1], wavelengths_m=provider.wavelengths_m)
+            with pytest.raises(ValueError, match="changed"):
+                q.validate_identity()
+
+
 @pytest.mark.parametrize("relation",["matched","knowledge_error","monochromatic"])
-def test_chromatic_wavefront_nuisance_is_the_derivative_of_the_forward_model(minimal_mapping,relation):
+@pytest.mark.parametrize("fine", [False, True])
+def test_chromatic_wavefront_nuisance_is_the_derivative_of_the_forward_model(minimal_mapping,relation,fine):
     from hwoslaps.fisher.api import prepare_forecast
     from hwoslaps.optics.chromatic import effective_kernel,sed_weights
     from hwoslaps.optics.kernels import KernelBinding
     from hwoslaps.fisher.psf_pair import PsfPair
     from hwoslaps.optics.wavefront import WavefrontMode
     mapping=chromatic_mapping(minimal_mapping,relation=relation)
+    if fine:
+        mapping["observation"]["rendering"] = {"kind": "fine", "factor": 2, "phase_yx": [.5, -.25]}
+        mapping["psf"]["truth"]["detector_oversampling"] = 4
     mapping["forecast"]["nuisances"].update(fixed=["*"],background_offset=False,
         wavefront={"modes":{"zernikes":{"nolls":[4,5]}},"step_nm":1.,"prior_sigma_nm":5.})
     with prepare_forecast(mapping) as prepared:

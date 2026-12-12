@@ -9,6 +9,7 @@ import types
 import numpy as np
 
 from ..observation.expected import Exposure, convolve_scene_light
+from ..optics.fine import FinePSF
 from ..optics.kernels import KernelBinding, convolve_real_space
 from ..scene.builder import Scene, build_scene
 from ..scene.cosmology import Cosmology
@@ -36,7 +37,11 @@ class SceneRenderer:
         object.__setattr__(self, "loaded_seds", types.MappingProxyType(dict(self.loaded_seds)))
 
     def scene(self, *, subhalo: Halo | None = None, spec: SceneSpec | None = None) -> Scene:
-        return build_scene(self.spec if spec is None else spec, self.cosmology, subhalo=subhalo,
+        spec = self.spec if spec is None else spec
+        if self.geometry is not None and self.geometry.rendering.factor > 1 and subhalo is not None:
+            if subhalo.model.type in ("PointMass", "SIS"):
+                raise ValueError("fine rendering does not support PointMass or SIS perturbations")
+        return build_scene(spec, self.cosmology, subhalo=subhalo, geometry=self.geometry,
                            perturbers=self.perturbers, assets=self.assets, loaded_seds=self.loaded_seds)
 
     def light_rate(self, scene: Scene, binding: KernelBinding,
@@ -58,6 +63,12 @@ class SceneRenderer:
                        derivatives: Sequence[np.ndarray] | Mapping[str, np.ndarray]) -> np.ndarray:
         geometry = rendering_geometry(scene, binding, self.geometry)
         _, images = render_scene_light(scene, geometry)
+
+        def apply(image, kernel, derivative):
+            if isinstance(kernel, FinePSF):
+                return kernel.convolve(image, derivative=derivative)
+            return convolve_real_space(image, derivative, scene.pixel_scale_arcsec)
+
         if isinstance(derivatives, Mapping):
             if set(derivatives) != set(scene.light_images) or set(scene.light_images) != set(binding.group_index):
                 raise ValueError("one derivative kernel is required for each bound light group")
@@ -66,7 +77,7 @@ class SceneRenderer:
                 derivative = derivatives[group]
                 if np.shape(derivative) != binding.for_group(group).shape:
                     raise ValueError(f"derivative support differs for light group {group}")
-                terms.append(convolve_real_space(image, derivative, scene.pixel_scale_arcsec))
+                terms.append(apply(image, binding.for_group(group), derivative))
             total = terms[0]
             for term in terms[1:]:
                 total = total + term
@@ -85,7 +96,7 @@ class SceneRenderer:
             light = images[members[0]]
             for member in members[1:]:
                 light = light + images[member]
-            terms.append(convolve_real_space(light, derivatives[index], scene.pixel_scale_arcsec))
+            terms.append(apply(light, binding.kernels[index], derivatives[index]))
         total = terms[0]
         for term in terms[1:]:
             total = total + term

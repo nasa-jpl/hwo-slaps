@@ -248,7 +248,7 @@ def _check_forecast(root: Mapping[str, Any], path: str) -> None:
     scene = parse_scene(root["scene"])
     spec = ForecastSpec.from_values(values)
     psf = root["psf"]
-    model_has_basis = psf["truth"]["kind"] == "optical" and psf["model"]["kind"] != "kernel"
+    model_has_basis = psf["truth"]["kind"] == "optical" and psf["model"]["kind"] not in ("kernel", "fine_kernel", "fine_kernel_cube")
     check_nuisance_spec(scene, spec.nuisances, model_has_basis=model_has_basis)
     if spec.nuisances.wavefront is not None:
         section = "model" if psf["model"]["kind"] == "optical" else "truth"

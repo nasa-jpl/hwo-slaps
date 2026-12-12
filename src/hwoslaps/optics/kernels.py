@@ -7,8 +7,8 @@ handoff to autoarray goes through a fresh copy (``make_convolver``,
 ``convolve_real_space``): ``al.Imaging`` divides its kernel by its sum and rebinds
 the array, so a dataset constructor never receives the cached convolver.
 
-Kernels are never resampled, cropped or padded: an even or malformed kernel is an
-error.
+Native kernels have odd sides and retain their original samples. Fine kernels
+carry a separate optical or pixel-integrated response through the same binding.
 """
 
 from __future__ import annotations
@@ -28,11 +28,12 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike
 
+from .fine import FinePSF
 from ..identity import KernelIdentity, array_digest, json_ready, read_file_snapshot
 
 __all__ = [
     "PIXEL_SCALE_ATOL_ARCSEC", "DetectorPSF", "KernelBinding", "convolve_real_space",
-    "deterministic_blas", "make_convolver",
+    "deterministic_blas", "make_convolver", "read_kernel_file",
 ]
 
 PIXEL_SCALE_ATOL_ARCSEC: float = 1.0e-12
@@ -85,6 +86,30 @@ def _kernel_array(values: ArrayLike, *, signed: bool) -> np.ndarray:
     if not signed and np.any(array < 0.0):
         raise ValueError("detector kernel values must be non-negative")
     return array
+
+
+def read_kernel_file(path, *, array_key, normalize, file_sha256):
+    """Decode a checked snapshot without interpreting pixel response or normalizing it."""
+    location = Path(path)
+    content, digest = read_file_snapshot(location)
+    if file_sha256 is not None and digest != file_sha256:
+        raise ValueError(f"{location}: file SHA-256 is {digest}, the configuration states {file_sha256}")
+    if location.suffix == ".npy":
+        if array_key is not None:
+            raise ValueError(f"{location}: a .npy kernel file has no members; array_key must be None")
+        values = np.load(io.BytesIO(content), allow_pickle=False)
+    elif location.suffix == ".npz":
+        if not isinstance(array_key, str) or not array_key:
+            raise ValueError(f"{location}: a .npz kernel file needs the member name in array_key")
+        with np.load(io.BytesIO(content), allow_pickle=False) as members:
+            if array_key not in members.files:
+                raise ValueError(f"{location}: no member {array_key!r}; members are {sorted(members.files)}")
+            values = members[array_key]
+    else:
+        raise ValueError(f"{location}: kernel files are .npy or .npz")
+    record = {"kind": "file", "path": str(location), "array_key": array_key, "file_sha256": digest,
+              "normalized": normalize, "captured_power_fraction": None}
+    return values, record
 
 
 @dataclass(frozen=True, eq=False)
@@ -150,30 +175,19 @@ class DetectorPSF:
         When ``file_sha256`` is given the file bytes must have that SHA-256 before the
         file is parsed. Pickled object arrays raise an error.
         """
-        location = Path(path)
-        content, digest = read_file_snapshot(location)
-        if file_sha256 is not None and digest != file_sha256:
-            raise ValueError(f"{location}: file SHA-256 is {digest}, the configuration states {file_sha256}")
-        if location.suffix == ".npy":
-            if array_key is not None:
-                raise ValueError(f"{location}: a .npy kernel file has no members; array_key must be None")
-            values = np.load(io.BytesIO(content), allow_pickle=False)
-        elif location.suffix == ".npz":
-            if not isinstance(array_key, str) or not array_key:
-                raise ValueError(f"{location}: a .npz kernel file needs the member name in array_key")
-            with np.load(io.BytesIO(content), allow_pickle=False) as members:
-                if array_key not in members.files:
-                    raise ValueError(f"{location}: no member {array_key!r}; members are {sorted(members.files)}")
-                values = members[array_key]
-        else:
-            raise ValueError(f"{location}: kernel files are .npy or .npz")
-        record = {"kind": "file", "path": str(location), "array_key": array_key, "file_sha256": digest,
-                  "normalized": normalize, "captured_power_fraction": None}
+        values, record = read_kernel_file(path, array_key=array_key, normalize=normalize, file_sha256=file_sha256)
         return cls.from_array(values, pixel_scale_arcsec, normalize=normalize, source=record)
 
     @property
     def shape(self) -> tuple[int, int]:
         return (int(self.kernel.shape[0]), int(self.kernel.shape[1]))
+
+    factor = 1
+    stage = "native"
+
+    @property
+    def padding(self):
+        return tuple(n // 2 for n in self.shape)
 
     def kernel_identity(self) -> KernelIdentity:
         return KernelIdentity(array_digest(self.kernel), self.shape, self.pixel_scale_arcsec)
@@ -259,6 +273,9 @@ def convolve_real_space(image: ArrayLike, kernel_values: ArrayLike, pixel_scale_
     return np.array(convolved.native, dtype=np.float64)
 
 
+PSFKernel = DetectorPSF | FinePSF
+
+
 @dataclass(frozen=True)
 class KernelBinding:
     """Which light groups share which kernel.
@@ -269,13 +286,15 @@ class KernelBinding:
     scale (a binding serves one scene grid).
     """
 
-    kernels: tuple[DetectorPSF, ...]
+    kernels: tuple[PSFKernel, ...]
     group_index: Mapping[str, int]
 
     def __post_init__(self) -> None:
         kernels = tuple(self.kernels)
-        if not kernels or not all(isinstance(kernel, DetectorPSF) for kernel in kernels):
-            raise ValueError("a kernel binding needs at least one DetectorPSF")
+        if not kernels or not all(isinstance(kernel, PSFKernel) for kernel in kernels):
+            raise ValueError("a kernel binding needs at least one DetectorPSF or FinePSF")
+        if any(kernel.factor != kernels[0].factor or kernel.stage != kernels[0].stage for kernel in kernels):
+            raise ValueError("a binding must share one PSF stage and rendering factor")
         digests = [kernel.kernel_identity().sha256 for kernel in kernels]
         if len(set(digests)) != len(digests):
             raise ValueError("kernels of a binding must be distinct; equal kernels share one entry")
@@ -291,15 +310,17 @@ class KernelBinding:
         object.__setattr__(self, "group_index", types.MappingProxyType(index))
 
     @classmethod
-    def from_groups(cls, kernels: Mapping[str, DetectorPSF]) -> KernelBinding:
+    def from_groups(cls, kernels: Mapping[str, PSFKernel]) -> KernelBinding:
         """Validate shared angular sampling, then deduplicate equal kernel arrays."""
         supplied = tuple(kernels.values())
-        if not supplied or not all(isinstance(kernel, DetectorPSF) for kernel in supplied):
-            raise ValueError("a kernel binding needs at least one DetectorPSF")
+        if not supplied or not all(isinstance(kernel, PSFKernel) for kernel in supplied):
+            raise ValueError("a kernel binding needs at least one DetectorPSF or FinePSF")
         scales = [kernel.pixel_scale_arcsec for kernel in supplied]
         if max(scales) - min(scales) > PIXEL_SCALE_ATOL_ARCSEC:
             raise ValueError("kernels of a binding must share one pixel scale")
-        distinct: list[DetectorPSF] = []
+        if any(k.factor != supplied[0].factor or k.stage != supplied[0].stage for k in supplied):
+            raise ValueError("a binding must share one PSF stage and rendering factor")
+        distinct: list[PSFKernel] = []
         position: dict[str, int] = {}
         index: dict[str, int] = {}
         for group, kernel in kernels.items():
@@ -311,11 +332,11 @@ class KernelBinding:
         return cls(tuple(distinct), index)
 
     @classmethod
-    def uniform(cls, kernel: DetectorPSF, groups: Sequence[str]) -> KernelBinding:
+    def uniform(cls, kernel: PSFKernel, groups: Sequence[str]) -> KernelBinding:
         """One kernel for every group."""
         return cls((kernel,), {group: 0 for group in groups})
 
-    def for_group(self, group: str) -> DetectorPSF:
+    def for_group(self, group: str) -> PSFKernel:
         if group not in self.group_index:
             raise KeyError(f"no kernel bound to light group {group!r}; groups are {list(self.group_index)}")
         return self.kernels[self.group_index[group]]
@@ -326,7 +347,7 @@ class KernelBinding:
         return tuple(group for group, position in self.group_index.items() if position == index)
 
     @property
-    def single(self) -> DetectorPSF:
+    def single(self) -> PSFKernel:
         """The kernel of every group; raises unless exactly one distinct kernel is bound."""
         if len(self.kernels) != 1:
             raise ValueError(f"the light groups use {len(self.kernels)} distinct kernels, not one")
@@ -334,7 +355,7 @@ class KernelBinding:
 
     def to_mapping(self) -> dict[str, Any]:
         return {
-            "kernels": [{"identity": kernel.kernel_identity().to_mapping(), "source": dict(kernel.source)}
+            "kernels": [{"identity": kernel.kernel_identity().to_mapping(), "source": json_ready(kernel.source)}
                         for kernel in self.kernels],
             "groups": dict(self.group_index),
         }

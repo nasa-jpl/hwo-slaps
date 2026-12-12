@@ -13,6 +13,10 @@ $$
 
 which can be compared with the forecast's *q* at the same mass and position.
 
+Nonlinear likelihoods currently require native rendering. Both matched validation
+and independent fitting reject [fine observations](observations.md#convolve-before-integrating)
+or fine model configurations before running a fit.
+
 Fits take minutes to hours each, depending on the image size and sampler settings.
 Use them to check a forecast at selected points, and use a GPU with the JAX likelihood
 for anything beyond a small test.

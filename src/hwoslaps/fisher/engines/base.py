@@ -40,6 +40,7 @@ class EngineContext:
     domain_radius_arcsec: float
     model_constant_adu: float | np.ndarray
     truth_constant_adu: float | np.ndarray | None
+    bias_adu: np.ndarray | None = None
 
     @property
     def mismatched(self) -> bool:

@@ -285,6 +285,35 @@ def test_observation_loader_rejects_single_field_domain_defects(tmp_path, defect
         load_observation(tmp_path / "invalid.npz")
 
 
+@pytest.mark.parametrize("change", ["exposure", "noise", "total", "plane"])
+def test_fine_observation_rejects_inconsistent_detector_values(tmp_path, change):
+    from hwoslaps.optics import FinePSF, KernelBinding
+    from hwoslaps.scene.rendering import RenderGeometry
+
+    original = observation_value(noisy=True, include_lens=True)
+    psf = FinePSF.from_array([[1.]], .1, factor=2, stage="optical_power", normalize=False)
+    binding = KernelBinding.uniform(psf, original.sampling)
+    fine = replace(original, psfs=binding, geometry=RenderGeometry.from_bindings(original.grid, binding))
+    path = save_observation(fine, tmp_path / "fine.npz")
+    with np.load(path, allow_pickle=False) as archive:
+        members = dict(archive)
+    if change == "exposure":
+        meta = json.loads(str(members["metadata_json"]))
+        meta["exposure"]["exposure_time_s"] *= 2
+        members["metadata_json"] = np.asarray(json.dumps(meta))
+    elif change == "noise":
+        members["noise_map_adu"] *= 2
+    elif change == "total":
+        members["light_rate_e_per_s"] *= 2
+        members["light__lens_e_per_s"] *= 2
+        members["light__source_e_per_s"] *= 2
+    else:
+        members["light__lens_e_per_s"] *= 2
+    np.savez(tmp_path / "invalid.npz", **members)
+    with pytest.raises(ValueError, match="inconsistent"):
+        load_observation(tmp_path / "invalid.npz")
+
+
 def test_observation_transport_keeps_valid_negative_noisy_data(tmp_path):
     from dataclasses import replace
     original = observation_value(noisy=True)

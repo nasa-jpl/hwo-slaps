@@ -117,6 +117,36 @@ def _reference_rate(fine_image, fwhm_pixels, factor):
     return matrix(ny) @ fine_image @ matrix(nx).T
 
 
+def test_fine_effective_psf_keeps_the_location_of_compact_light(minimal_mapping, tmp_path):
+    """Same rays for both operators, independent continuous Gaussian on the receiving side."""
+    from hwoslaps.simulation import simulate
+
+    factor, width = 8, .5
+    light = _unlensed_lights()["Exponential r_e 0.5 px"]
+    mapping = _unlensed_mapping(light, (.375, .125))
+    mapping["grid"].update(shape=[24, 27], over_sample_size=factor)
+    minimal_mapping["scene"] = mapping
+    fine = build_scene(parse_scene(_fine(mapping, factor)), COSMOLOGY, subhalo=None)
+    oracle = _reference_rate(fine.light_images["lens"], width, factor)
+    np.save(tmp_path / "native.npy", _engine_kernel(width, PIXEL).kernel)
+    minimal_mapping["psf"]["truth"] = {"kind": "kernel", "pixel_scale_arcsec": PIXEL,
+                                       "path": str(tmp_path / "native.npy")}
+    before = simulate(minimal_mapping, subhalo=None, noise_seed=None)
+    offsets = (np.arange(7 * factor) - (7 * factor - 1) / 2) / factor
+    g = _pixel_gaussian(offsets, width)
+    np.save(tmp_path / "effective.npy", np.outer(g, g))
+    minimal_mapping["observation"]["rendering"] = {"kind": "fine", "factor": factor}
+    minimal_mapping["psf"]["truth"] = {"kind": "fine_kernel", "stage": "effective", "centre": "symmetric",
+        "pixel_scale_arcsec": PIXEL / factor, "path": str(tmp_path / "effective.npy"), "normalize": False}
+    after = simulate(minimal_mapping, subhalo=None, noise_seed=None)
+    # The unpadded oracle lacks faint exterior sky. Test the interior, away from its finite boundary.
+    interior = np.s_[4:-4, 4:-4]
+    np.testing.assert_allclose(after.light_rate_by_plane_e_per_s["lens"][interior], oracle[interior],
+                               atol=2e-13, rtol=2e-12)
+    assert np.linalg.norm(before.light_rate_by_plane_e_per_s["lens"] - oracle) > .05 * np.linalg.norm(oracle)
+    assert before.sampling == after.sampling
+
+
 @dataclass(frozen=True)
 class Render:
     native: np.ndarray          # the compared group's native light image (engine route input)

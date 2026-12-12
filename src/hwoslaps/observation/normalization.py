@@ -175,7 +175,9 @@ def resolve_observing(scene: SceneSpec, instrument: InstrumentSpec, observation:
                 values[amplitude_key] = amplitude
                 updated = replace(component, values=frozen_value(values), flux=None)
                 from ..scene.builder import render_component_unlensed
-                ratio = float(render_component_unlensed(updated, scene.grid, assets=loaded_assets).sum()) * omega_pixel / (amplitude * unit_integral)
+                unlensed = render_component_unlensed(updated, scene.grid, assets=loaded_assets,
+                                                     origin=observation.rendering.origin(scene.grid))
+                ratio = float(unlensed.sum()) * omega_pixel / (amplitude * unit_integral)
             light.append(updated)
             if record_needed:
                 magnitude = None

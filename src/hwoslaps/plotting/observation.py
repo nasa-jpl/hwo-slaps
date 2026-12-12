@@ -31,9 +31,11 @@ def plot_observation(observation: Observation, quantity: Literal["data", "expect
         values = {"data": observation.data_adu, "expected": observation.expected_adu,
                   "noise": observation.noise_map_adu}[quantity]
     ax = axes_or_new(ax)
-    ax.imshow(values, origin="upper", extent=pixel_extent(observation.grid.shape,
-                                                         observation.grid.pixel_scale_arcsec),
-              interpolation="nearest")
+    extent = pixel_extent(observation.grid.shape, observation.grid.pixel_scale_arcsec)
+    if observation.geometry is not None:
+        y, x = observation.geometry.rendering.origin(observation.grid)
+        extent = (extent[0] + x, extent[1] + x, extent[2] + y, extent[3] + y)
+    ax.imshow(values, origin="upper", extent=extent, interpolation="nearest")
     ax.set_xlabel("x (arcsec)")
     ax.set_ylabel("y (arcsec)")
     ax.set_title(_LABELS["expected"] if quantity == "data" and observation.kind == "expected" else _LABELS[quantity])

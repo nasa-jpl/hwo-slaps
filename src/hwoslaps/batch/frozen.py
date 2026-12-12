@@ -245,8 +245,11 @@ def persist_plan(output, plan):
                 raise BatchConflict(f'persisted effective configuration changed: {path}')
         else:
             path = publish(path, arm.config.to_mapping(), write_yaml)
-        arms.append({'member_index': arm.member.index, 'name': arm.name, 'base_name': arm.base_name,
-                     'direction': arm.direction, 'config_digest': arm.config_digest, 'sha256': file_digest(path)})
+        entry = {'member_index': arm.member.index, 'name': arm.name, 'base_name': arm.base_name,
+                 'direction': arm.direction, 'config_digest': arm.config_digest, 'sha256': file_digest(path)}
+        if arm.config.observation.rendering.factor > 1:
+            entry['rendering'] = arm.config.observation.rendering.to_mapping()
+        arms.append(entry)
     record = {'schema': 1, 'spec_identity': identity,
               'base_config_digest': plan.spec.base.digest(), 'spec_digest': plan.spec_digest,
               'population_digest': plan.population_digest, 'file_digests': dict(plan.file_digests),
@@ -360,6 +363,9 @@ def restored_plan(output, spec):
         config = parse_config(read_yaml(config_path))
         if config.digest() != arm['config_digest']:
             raise BatchConflict(f'persisted effective configuration identity changed: {config_path}')
+        rendering = config.observation.rendering
+        if arm.get('rendering') != (rendering.to_mapping() if rendering.factor > 1 else None):
+            raise BatchConflict(f'persisted rendering operator changed: {config_path}')
         configurations.append(PlannedArm(member, arm['name'], arm['base_name'], arm['direction'], config, arm['config_digest']))
     by_arm = {(arm.member.index, arm.name): arm for arm in configurations}
     jobs = []

@@ -105,6 +105,13 @@ result = forecast(prepared, masses_msun=[1e7], positions=[[0.0, 1.0], [1.0, 0.0]
 
 `prepared.mask` is the resulting boolean image.
 
+For [fine rendering](observations.md#convolve-before-integrating), the PSF border
+uses the largest contributing **detector-pixel** displacement of the model kernels
+on each axis. A lens-centred annulus accounts for the detector pointing. A
+grid-centred annulus moves with the detector. JAX evaluates padded linear FFTs
+on the fine grid. Reduce `Execution(batch_size=...)` to limit the number of
+simultaneous positions without changing the physical operator.
+
 ## Nuisance parameters
 
 By default, every parameter of the lens mass, lens light and source light is profiled,

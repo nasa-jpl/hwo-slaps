@@ -14,8 +14,9 @@ from .scene.cosmology import Cosmology
 from .scene.halos import Halo
 from .scene.image_source import load_scene_image_assets
 from .scene.perturbers import realize_perturbers
+from .scene.rendering import RenderGeometry
 from .spectra.bandpass import build_bandpass
-from .fisher.psf_pair import bind_truth, truth_provider, validate_loaded_psf_files
+from .fisher.psf_pair import bind_psfs, bind_truth, truth_provider, validate_loaded_psf_files, validate_psf_pair_files
 
 if TYPE_CHECKING:
     from .fisher.api import PreparedForecast
@@ -52,6 +53,9 @@ def simulate(source: ConfigSource | PreparedForecast, *, subhalo: Halo | None, n
                                sampling=source.observation.sampling, geometry=source.renderer.geometry)
     else:
         config = resolve_config(source, base_dir=base_dir)
+        rendering = config.observation.rendering
+        if (rendering.factor > 1 and isinstance(subhalo, Halo) and subhalo.model.type in ("PointMass", "SIS")):
+            raise ValueError("fine rendering does not support PointMass or SIS perturbations")
         identity = config.capture_identity()
         config_digest = identity["config_digest"]
         manifest = identity["file_digests"]
@@ -69,14 +73,24 @@ def simulate(source: ConfigSource | PreparedForecast, *, subhalo: Halo | None, n
         for path, digest in setup.file_digests.items():
             validate_loaded_file(path, digest, manifest)
         _validate_subhalo(subhalo, setup.scene, cosmology)
-        kernels, _ = bind_truth(provider, setup.scene, setup.instrument, loaded_seds=setup.loaded_seds)
+        geometry = None
+        if rendering.factor > 1:
+            # Use the identical exterior sky and FFT support as a prepared forecast.
+            pair = bind_psfs(config, setup.scene, setup.instrument, truth=provider, loaded_seds=setup.loaded_seds)
+            validate_psf_pair_files(pair, manifest)
+            kernels = pair.truth_kernels
+            geometry = RenderGeometry.from_bindings(setup.scene.grid, kernels, pair.model_kernels, rendering=rendering)
+        else:
+            kernels, _ = bind_truth(provider, setup.scene, setup.instrument, loaded_seds=setup.loaded_seds)
+            validate_loaded_psf_files(provider, kernels, manifest)
         perturbers = realize_perturbers(setup.scene, cosmology, seed=config.seed)
-        validate_loaded_psf_files(provider, kernels, manifest)
-        smooth = build_scene(setup.scene, cosmology, subhalo=None, perturbers=perturbers, assets=assets, loaded_seds=setup.loaded_seds)
+        smooth = build_scene(setup.scene, cosmology, subhalo=None, perturbers=perturbers, assets=assets,
+                             loaded_seds=setup.loaded_seds, geometry=geometry)
         sampling = native_sampling_variation(smooth)
         scene = smooth if subhalo is None else build_scene(setup.scene, cosmology, subhalo=subhalo,
-                                                         perturbers=perturbers, assets=assets, loaded_seds=setup.loaded_seds)
+                                                         perturbers=perturbers, assets=assets,
+                                                         loaded_seds=setup.loaded_seds, geometry=geometry)
         expected = observe(scene, kernels, setup.exposure, config_digest=config_digest,
-                           photometry=setup.photometry, sampling=sampling)
+                           photometry=setup.photometry, sampling=sampling, geometry=geometry)
         validate_file_manifest(manifest)
     return expected if noise_seed is None else expected.draw(noise_seed)

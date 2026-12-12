@@ -17,7 +17,7 @@ import math
 import numbers
 import types
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Real as RealNumber
 from pathlib import Path
 from typing import Any, Literal, Protocol, Sequence
@@ -28,7 +28,8 @@ from ..config.checks import (
     Boolean, ConfigError, FilePath, Integer, Key, Nullable, Real, Rule, Sha256, Shape, Table, Text, Variants,
 )
 from ..identity import array_digest, read_file_snapshot
-from .kernels import PIXEL_SCALE_ATOL_ARCSEC, DetectorPSF
+from .fine import FinePSF
+from .kernels import PIXEL_SCALE_ATOL_ARCSEC, DetectorPSF, PSFKernel, read_kernel_file
 from .knowledge_error import (
     DRAW_TABLE, KnowledgeErrorDraw, WavefrontDrawSpec, draw_knowledge_error, draw_wavefront, parse_wavefront_draw,
 )
@@ -45,6 +46,9 @@ __all__ = [
 
 class PSFProvider(Protocol):
     """What the forecast, observation and inference layers need from a PSF."""
+
+    @property
+    def factor(self) -> int: ...
 
     @property
     def pixel_scale_arcsec(self) -> float: ...
@@ -65,10 +69,10 @@ class PSFProvider(Protocol):
     def collecting_area_m2(self) -> float | None: ...
 
     def kernel(self, wavelength_m: float | None = None, *,
-               coefficients: WavefrontCoefficients | None = None) -> DetectorPSF: ...
+               coefficients: WavefrontCoefficients | None = None) -> PSFKernel: ...
 
     def kernels(self, wavelengths_m: Sequence[float] | None = None, *,
-                coefficients: WavefrontCoefficients | None = None) -> tuple[DetectorPSF, ...]: ...
+                coefficients: WavefrontCoefficients | None = None) -> tuple[PSFKernel, ...]: ...
 
     @property
     def file_digests(self) -> Mapping[str, str]: ...
@@ -77,19 +81,23 @@ class PSFProvider(Protocol):
 
 
 class KernelPSF:
-    """One fixed detector kernel: no spectral information and no wavefront modes."""
+    """One fixed native or fine kernel without spectral information or wavefront modes."""
 
-    def __init__(self, psf: DetectorPSF) -> None:
-        if not isinstance(psf, DetectorPSF):
-            raise ValueError(f"a kernel provider wraps a DetectorPSF, got {type(psf).__name__}")
+    def __init__(self, psf: PSFKernel) -> None:
+        if not isinstance(psf, PSFKernel):
+            raise ValueError(f"a kernel provider wraps a DetectorPSF or FinePSF, got {type(psf).__name__}")
         self._psf = psf
 
     @property
-    def psf(self) -> DetectorPSF:
+    def factor(self) -> int:
+        return self._psf.factor
+
+    @property
+    def psf(self) -> PSFKernel:
         return self._psf
 
     def kernels(self, wavelengths_m: Sequence[float] | None = None, *,
-                coefficients: WavefrontCoefficients | None = None) -> tuple[DetectorPSF, ...]:
+                coefficients: WavefrontCoefficients | None = None) -> tuple[PSFKernel, ...]:
         raise ValueError("a kernel PSF has no spectral information; it has one fixed kernel")
 
     @property
@@ -123,7 +131,7 @@ class KernelPSF:
         return None
 
     def kernel(self, wavelength_m: float | None = None, *,
-               coefficients: WavefrontCoefficients | None = None) -> DetectorPSF:
+               coefficients: WavefrontCoefficients | None = None) -> PSFKernel:
         """The kernel itself; a wavelength or coefficients cannot be honoured and raise."""
         if wavelength_m is not None:
             raise ValueError("a kernel PSF has no spectral information; it has one kernel at every wavelength")
@@ -137,15 +145,15 @@ class KernelPSF:
 
 
 class KernelCubePSF:
-    """Tabulated detector kernels evaluated only at their exact declared wavelengths."""
+    """Tabulated native or fine kernels evaluated only at their exact declared wavelengths."""
 
-    def __init__(self, kernels: Sequence[DetectorPSF], wavelengths_m: Sequence[float]) -> None:
+    def __init__(self, kernels: Sequence[PSFKernel], wavelengths_m: Sequence[float]) -> None:
         wavelengths = checked_wavelengths(wavelengths_m)
         supplied = tuple(kernels)
-        if len(supplied) != len(wavelengths) or not all(isinstance(kernel, DetectorPSF) for kernel in supplied):
+        if len(supplied) != len(wavelengths) or not all(isinstance(kernel, PSFKernel) for kernel in supplied):
             raise ValueError("a kernel cube needs one DetectorPSF per declared wavelength")
         first = supplied[0]
-        if any(kernel.shape != first.shape or
+        if any(kernel.shape != first.shape or kernel.stage != first.stage or kernel.factor != first.factor or
                abs(kernel.pixel_scale_arcsec - first.pixel_scale_arcsec) > PIXEL_SCALE_ATOL_ARCSEC
                for kernel in supplied):
             raise ValueError("every cube node must have the same support and pixel sampling")
@@ -160,13 +168,17 @@ class KernelCubePSF:
             if source.get("kind") != "cube" or source.get("wavelength_m") != wavelength \
                     or source["captured_power_fraction"] is not None:
                 source.update(kind="cube", wavelength_m=wavelength, captured_power_fraction=None)
-                kernel = DetectorPSF.from_array(kernel.kernel, kernel.pixel_scale_arcsec, normalize=False, source=source)
+                kernel = replace(kernel, source=source)
             nodes.append(kernel)
         self._kernels = tuple(nodes)
         self._wavelengths_m = wavelengths
         self._file_digests = types.MappingProxyType(files)
         if not all(math.isfinite(edge) for edge in self.support_m):
             raise ValueError("cube spectral coverage must be finite")
+
+    @property
+    def factor(self) -> int:
+        return self._kernels[0].factor
 
     @property
     def pixel_scale_arcsec(self) -> float:
@@ -218,7 +230,7 @@ class KernelCubePSF:
                              "cube kernels are never extrapolated")
 
     def kernel(self, wavelength_m: float | None = None, *,
-               coefficients: WavefrontCoefficients | None = None) -> DetectorPSF:
+               coefficients: WavefrontCoefficients | None = None) -> PSFKernel:
         if coefficients is not None:
             raise ValueError("a kernel cube has no wavefront basis")
         if wavelength_m is None:
@@ -231,7 +243,7 @@ class KernelCubePSF:
         return self._kernels[self._wavelengths_m.index(wavelength)]
 
     def kernels(self, wavelengths_m: Sequence[float] | None = None, *,
-                coefficients: WavefrontCoefficients | None = None) -> tuple[DetectorPSF, ...]:
+                coefficients: WavefrontCoefficients | None = None) -> tuple[PSFKernel, ...]:
         if coefficients is not None:
             raise ValueError("a kernel cube has no wavefront basis")
         if wavelengths_m is None:
@@ -252,6 +264,7 @@ class KernelCubeSpec:
     pixel_scale_arcsec: float
     normalize: bool
     file_sha256: str | None
+    stage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +276,7 @@ class KernelFileSpec:
     pixel_scale_arcsec: float
     normalize: bool
     file_sha256: str | None
+    stage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -293,7 +307,7 @@ class MonochromaticModel:
 
 
 PsfTruthSpec = OpticalSpec | KernelFileSpec | KernelCubeSpec
-PsfModelSpec = MatchedModel | KernelFileSpec | OpticalSpec | WavefrontModel | KnowledgeErrorModel | MonochromaticModel
+PsfModelSpec = MatchedModel | KernelFileSpec | KernelCubeSpec | OpticalSpec | WavefrontModel | KnowledgeErrorModel | MonochromaticModel
 
 
 @dataclass(frozen=True)
@@ -338,6 +352,28 @@ KERNEL_CUBE_TABLE = Table((
     Key("normalize", Boolean(), "divide each slice by its sum; false preserves unit-kernel bytes", default=True),
     Key("file_sha256", Nullable(Sha256()), "SHA-256 of the bytes decoded for both cube members", default=None),
 ))
+
+
+_FINE_KEYS = (
+    Key("stage", Text(("optical_intensity", "optical_power", "effective")),
+        "intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel"),
+    Key("centre", Text(("symmetric",)), "zero offset lies at the geometric centre of the supplied array"),
+)
+
+def _fine_table(base: Table) -> Table:
+    notes = {
+        "path": "fine PSF samples in the supplied detector orientation" if base is KERNEL_FILE_TABLE
+                else "fine kernels and wavelengths_m in one .npz snapshot",
+        "pixel_scale_arcsec": "detector pixel scale divided by observation.rendering.factor",
+        "normalize": "normalize each optical kernel or each effective PSF phase to unit flux. "
+                     "False requires unit flux within 1e-10",
+    }
+    return replace(base, keys=tuple(replace(key, doc=notes.get(key.name, key.doc))
+                                   for key in base.keys) + _FINE_KEYS)
+
+
+FINE_FILE_TABLE = _fine_table(KERNEL_FILE_TABLE)
+FINE_CUBE_TABLE = _fine_table(KERNEL_CUBE_TABLE)
 
 
 def _check_optical(values: Mapping[str, Any], path: str) -> None:
@@ -404,11 +440,13 @@ def _check_relations(values: Mapping[str, Any], path: str) -> None:
 
 PSF_TABLE = Table((
     Key("truth", Variants("kind", {"kernel": KERNEL_FILE_TABLE, "kernel_cube": KERNEL_CUBE_TABLE,
+                                  "fine_kernel": FINE_FILE_TABLE, "fine_kernel_cube": FINE_CUBE_TABLE,
                                   "optical": OPTICAL_TABLE}),
         "the PSF that makes the data"),
     Key("model", Variants("kind", {
         "matched": Table(()),
         "kernel": KERNEL_FILE_TABLE,
+        "fine_kernel": FINE_FILE_TABLE, "fine_kernel_cube": FINE_CUBE_TABLE,
         "optical": OPTICAL_TABLE,
         "wavefront": WAVEFRONT_MODEL_TABLE,
         "knowledge_error": Table((Key("draw", DRAW_TABLE, "knowledge-error draw added to the truth coefficients"),)),
@@ -424,7 +462,8 @@ def _kernel_file_spec(values: Mapping[str, Any]) -> KernelFileSpec:
     array_key = values["array_key"]
     if array_key is None and path.suffix == ".npz":
         array_key = "kernel"
-    return KernelFileSpec(path, array_key, values["pixel_scale_arcsec"], values["normalize"], values["file_sha256"])
+    return KernelFileSpec(path, array_key, values["pixel_scale_arcsec"], values["normalize"], values["file_sha256"],
+                          values.get("stage"))
 
 
 def _optical_spec(values: Mapping[str, Any], path: str) -> OpticalSpec:
@@ -440,17 +479,21 @@ def parse_psf(mapping: Mapping[str, Any], path: str = "psf") -> PsfSpec:
     """The ``psf`` section, read strictly through ``PSF_TABLE``."""
     values = PSF_TABLE.read(mapping, path)
     truth = values["truth"]
-    if truth["kind"] == "kernel":
+    if truth["kind"] in ("kernel", "fine_kernel"):
         truth_spec: PsfTruthSpec = _kernel_file_spec(truth)
-    elif truth["kind"] == "kernel_cube":
-        truth_spec = KernelCubeSpec(Path(truth["path"]), truth["pixel_scale_arcsec"], truth["normalize"], truth["file_sha256"])
+    elif truth["kind"] in ("kernel_cube", "fine_kernel_cube"):
+        truth_spec = KernelCubeSpec(Path(truth["path"]), truth["pixel_scale_arcsec"], truth["normalize"],
+                                    truth["file_sha256"], truth.get("stage"))
     else:
         truth_spec = _optical_spec(truth, _join(path, "truth"))
     model = values["model"]
     where = _join(path, "model")
     if model["kind"] == "matched":
         model_spec: PsfModelSpec = MatchedModel()
-    elif model["kind"] == "kernel":
+    elif model["kind"] == "fine_kernel_cube":
+        model_spec = KernelCubeSpec(Path(model["path"]), model["pixel_scale_arcsec"], model["normalize"],
+                                    model["file_sha256"], model["stage"])
+    elif model["kind"] in ("kernel", "fine_kernel"):
         model_spec = _kernel_file_spec(model)
     elif model["kind"] == "optical":
         model_spec = _optical_spec(model, where)
@@ -468,7 +511,7 @@ def parse_psf(mapping: Mapping[str, Any], path: str = "psf") -> PsfSpec:
 
 def _kernel_files(psf: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
     return [(section, psf[section]) for section in ("truth", "model")
-            if psf[section]["kind"] in ("kernel", "kernel_cube")]
+            if psf[section]["kind"] in ("kernel", "kernel_cube", "fine_kernel", "fine_kernel_cube")]
 
 
 def _same_pixel_scale(first: float, second: float) -> bool:
@@ -477,12 +520,28 @@ def _same_pixel_scale(first: float, second: float) -> bool:
 
 
 def _check_kernel_pixel_scales(root: Mapping[str, Any], path: str) -> None:
-    scale = root["scene"]["grid"]["pixel_scale_arcsec"]
+    scene = root["scene"]
+    factor = root.get("observation", {}).get("rendering", {}).get("factor", 1)
+    scale = scene["grid"]["pixel_scale_arcsec"]
+    if factor > 1:
+        if scene["grid"]["over_sample_size"] % factor:
+            raise ConfigError("scene.grid.over_sample_size", "must be a multiple of the fine rendering factor")
+        halos = [scene["subhalo"], *scene["perturbers"]["halos"], *scene["perturbers"]["populations"]]
+        if any(halo["type"] in ("PointMass", "SIS") for halo in halos):
+            raise ConfigError("observation.rendering", "fine rendering does not support PointMass or SIS perturbations")
+        for section in ("truth", "model"):
+            spec = root["psf"][section]
+            if spec["kind"] == "optical" and spec["detector_oversampling"] % factor:
+                raise ConfigError(f"psf.{section}.detector_oversampling",
+                                  "must be a multiple of the fine rendering factor")
     for section, kernel_file in _kernel_files(root["psf"]):
-        if not _same_pixel_scale(kernel_file["pixel_scale_arcsec"], scale):
+        if ("stage" in kernel_file) != (factor > 1):
+            raise ConfigError(f"psf.{section}.kind", "fine rendering requires a fine kernel or optical PSF; "
+                              "native rendering requires a detector kernel or optical PSF")
+        if not _same_pixel_scale(kernel_file["pixel_scale_arcsec"] * factor, scale):
             raise ConfigError(f"psf.{section}.pixel_scale_arcsec",
                               f"the kernel is sampled at {kernel_file['pixel_scale_arcsec']!r} arcsec but "
-                              f"scene.grid.pixel_scale_arcsec is {scale!r}; kernels are never resampled")
+                              f"scene.grid.pixel_scale_arcsec is {scale!r} and factor is {factor}; kernels are never resampled")
 
 
 def _check_truth_sampling(root: Mapping[str, Any], path: str) -> None:
@@ -524,7 +583,9 @@ def _check_spectral_inputs(root: Mapping[str, Any], path: str) -> None:
 
 
 CROSS_RULES: tuple[Rule, ...] = (
-    Rule("every kernel file is sampled at scene.grid.pixel_scale_arcsec", _check_kernel_pixel_scales),
+    Rule("fine files use detector spacing divided by the rendering factor. The factor must divide the "
+         "ray and optical quadrature counts. PointMass and SIS perturbations require native rendering",
+         _check_kernel_pixel_scales),
     Rule("optical truth and model nodes fit within the focal period and meet sub-pixel Nyquist",
          _check_truth_sampling),
     Rule("wavelength_samples requires a bandpass and component SEDs", _check_spectral_inputs),
@@ -539,20 +600,32 @@ def _scene_pixel_scale(value: Any) -> float:
     return float(value)
 
 
-def _require_pixel_scale(psf: DetectorPSF, pixel_scale_arcsec: float, what: str) -> None:
+def _require_pixel_scale(psf: PSFKernel, pixel_scale_arcsec: float, what: str) -> None:
     if not _same_pixel_scale(psf.pixel_scale_arcsec, pixel_scale_arcsec):
         raise ValueError(f"{what} is sampled at {psf.pixel_scale_arcsec!r} arcsec, the scene at "
                          f"{pixel_scale_arcsec!r} arcsec; kernels are never resampled")
 
 
-def _kernel_provider(spec: KernelFileSpec, pixel_scale_arcsec: float, what: str) -> KernelPSF:
-    psf = DetectorPSF.from_file(spec.path, pixel_scale_arcsec=spec.pixel_scale_arcsec, array_key=spec.array_key,
-                                normalize=spec.normalize, file_sha256=spec.file_sha256)
+def _external_kernel(spec, values, source, scale, factor):
+    if (spec.stage is not None) != (factor > 1):
+        raise ValueError("native and fine PSF declarations are not interchangeable")
+    if factor > 1:
+        if not _same_pixel_scale(spec.pixel_scale_arcsec * factor, scale):
+            raise ValueError("fine PSF sample spacing must equal the detector pixel scale divided by factor")
+        return FinePSF.from_array(values, scale, factor=factor, stage=spec.stage,
+                                  normalize=spec.normalize, source=source)
+    return DetectorPSF.from_array(values, spec.pixel_scale_arcsec, normalize=spec.normalize, source=source)
+
+
+def _kernel_provider(spec: KernelFileSpec, pixel_scale_arcsec: float, what: str, factor: int) -> KernelPSF:
+    values, source = read_kernel_file(spec.path, array_key=spec.array_key, normalize=spec.normalize,
+                                      file_sha256=spec.file_sha256)
+    psf = _external_kernel(spec, values, source, pixel_scale_arcsec, factor)
     _require_pixel_scale(psf, pixel_scale_arcsec, what)
     return KernelPSF(psf)
 
 
-def _cube_provider(spec: KernelCubeSpec, pixel_scale_arcsec: float) -> KernelCubePSF:
+def _cube_provider(spec: KernelCubeSpec, pixel_scale_arcsec: float, factor: int) -> KernelCubePSF:
     content, digest = read_file_snapshot(spec.path)
     if spec.file_sha256 is not None and digest != spec.file_sha256:
         raise ValueError(f"{spec.path}: file SHA-256 is {digest}, the configuration states {spec.file_sha256}")
@@ -563,7 +636,7 @@ def _cube_provider(spec: KernelCubeSpec, pixel_scale_arcsec: float) -> KernelCub
     if values.ndim != 3 or wavelengths.ndim != 1 or values.shape[0] != len(wavelengths):
         raise ValueError(f"{spec.path}: kernels must be (n, ny, nx) and wavelengths_m must be (n,)")
     nodes = checked_wavelengths(wavelengths)
-    kernels = tuple(DetectorPSF.from_array(values[index], spec.pixel_scale_arcsec, normalize=spec.normalize,
+    kernels = tuple(_external_kernel(spec, values[index], scale=pixel_scale_arcsec, factor=factor,
                    source={"kind": "cube", "path": str(spec.path), "file_sha256": digest, "array_index": index,
                            "wavelength_m": wavelength, "normalized": spec.normalize, "captured_power_fraction": None})
                     for index, wavelength in enumerate(nodes))
@@ -572,21 +645,22 @@ def _cube_provider(spec: KernelCubeSpec, pixel_scale_arcsec: float) -> KernelCub
     return provider
 
 
-def build_psf_provider(spec: PsfTruthSpec, *, pixel_scale_arcsec: float,
+def build_psf_provider(spec: PsfTruthSpec, *, pixel_scale_arcsec: float, factor: int = 1,
                        wavelengths_m: Sequence[float] | None = None,
                        bandpass_support_m: tuple[float, float] | None = None) -> PSFProvider:
     """The truth provider at the scene pixel scale; evaluates no kernel (a kernel file is read)."""
     scale = _scene_pixel_scale(pixel_scale_arcsec)
+    factor = Integer(min=1)(factor, "factor")
     if bandpass_support_m is not None and not isinstance(spec, KernelCubeSpec):
         raise ValueError("bandpass_support_m checks only a tabulated kernel cube")
     if isinstance(spec, KernelFileSpec):
         if wavelengths_m is not None:
             raise ValueError("a fixed kernel has no spectral information; supplied wavelength nodes cannot be honoured")
-        return _kernel_provider(spec, scale, "psf.truth")
+        return _kernel_provider(spec, scale, "psf.truth", factor)
     if isinstance(spec, KernelCubeSpec):
         if wavelengths_m is not None:
             raise ValueError("a kernel cube declares its own tabulated wavelengths; supplied nodes cannot replace them")
-        provider = _cube_provider(spec, scale)
+        provider = _cube_provider(spec, scale, factor)
         if bandpass_support_m is not None:
             provider.validate_bandpass_support(bandpass_support_m)
         return provider
@@ -605,7 +679,7 @@ def build_psf_provider(spec: PsfTruthSpec, *, pixel_scale_arcsec: float,
         draw = draw_wavefront(basis, spec.draw)
         coefficients = draw.coefficients
     return OpticalPSF(spec, pupil=pupil, basis=basis, pixel_scale_arcsec=scale, coefficients=coefficients,
-                      draw=draw, wavelengths_m=nodes)
+                      draw=draw, wavelengths_m=nodes, factor=factor)
 
 
 def _optical_truth(truth: PSFProvider, relation: str) -> OpticalPSF:
@@ -633,7 +707,9 @@ def build_model_psf(spec: PsfModelSpec, truth: PSFProvider, *, pixel_scale_arcse
             raise ValueError("monochromatic wavelength_nm must be positive and finite")
         return ModelPSF(optical, "monochromatic", None, spec.wavelength_nm)
     if isinstance(spec, KernelFileSpec):
-        return ModelPSF(_kernel_provider(spec, scale, "psf.model"), "kernel", None)
+        return ModelPSF(_kernel_provider(spec, scale, "psf.model", truth.factor), "kernel", None)
+    if isinstance(spec, KernelCubeSpec):
+        return ModelPSF(_cube_provider(spec, scale, truth.factor), "kernel", None)
     if isinstance(spec, OpticalSpec):
         optical = _optical_truth(truth, "optical")
         if (spec.wavelength_m, spec.wavelength_samples) != (optical.spec.wavelength_m, optical.spec.wavelength_samples):
@@ -641,7 +717,8 @@ def build_model_psf(spec: PsfModelSpec, truth: PSFProvider, *, pixel_scale_arcse
         nodes = optical.wavelengths_m if wavelengths_m is None else checked_wavelengths(wavelengths_m)
         if nodes != optical.wavelengths_m:
             raise ValueError("an optical model must use the truth's wavelength nodes")
-        return ModelPSF(build_psf_provider(spec, pixel_scale_arcsec=scale, wavelengths_m=nodes), "optical", None)
+        provider = build_psf_provider(spec, pixel_scale_arcsec=scale, wavelengths_m=nodes, factor=truth.factor)
+        return ModelPSF(provider, "optical", None)
     if isinstance(spec, WavefrontModel):
         optical = _optical_truth(truth, "wavefront")
         if (spec.wavefront is None) == (spec.offset is None):

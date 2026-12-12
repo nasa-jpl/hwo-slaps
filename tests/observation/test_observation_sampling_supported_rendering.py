@@ -78,9 +78,14 @@ def test_aligned_fixed_singular_halo_keeps_finite_public_rendering(
 
 
 @pytest.mark.parametrize("entrypoint", ["simulate", "prepare_forecast"])
+@pytest.mark.parametrize("fine", [False, True])
 def test_exterior_image_scattered_onto_detector_keeps_crop_and_unassessed_diagnostic(
-        minimal_mapping, tmp_path, entrypoint):
-    mapping = _mapping(minimal_mapping, tmp_path, shape=(11, 11), sub=2, kernel_size=5)
+        minimal_mapping, tmp_path, entrypoint, fine):
+    mapping = _mapping(minimal_mapping, tmp_path, shape=(11, 11), sub=2, kernel_size=9 if fine else 5)
+    if fine:
+        mapping["observation"]["rendering"] = {"kind": "fine", "factor": 2}
+        mapping["psf"]["truth"].update(kind="fine_kernel", stage="optical_power",
+                                       centre="symmetric", pixel_scale_arcsec=.05)
     asset = tmp_path / "compact-exterior.npz"
     sb = np.ones((9, 9), dtype=float)
     sb /= sb.sum()*0.01**2

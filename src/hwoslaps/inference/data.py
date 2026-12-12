@@ -73,6 +73,8 @@ def _consistent_sampling(imaging: Any, size: int) -> dict[str, int | None]:
 def build_fit_data(observation: Observation, model_kernel: DetectorPSF, *, mask_name: str,
                    base_mask: np.ndarray, over_sample_size: int, independent: bool = False) -> FitData:
     """Build a fresh AutoLens dataset in e-/s; normalization touches only a model-kernel copy."""
+    if observation.geometry is not None or not isinstance(model_kernel, DetectorPSF):
+        raise ValueError("nonlinear fitting does not support fine rendering")
     if model_kernel.shape == (1, 1):
         raise ValueError("a 1x1 model kernel leaves AutoArray an empty blurring grid; use a larger kernel")
     if isinstance(over_sample_size, bool) or not isinstance(over_sample_size, (int, np.integer)) \

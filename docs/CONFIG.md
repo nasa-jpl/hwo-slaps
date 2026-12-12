@@ -13,7 +13,7 @@ Engine configuration. Section-local rules run before these cross-section rules.
 | `observation` | mapping, see `observation` | required |  | exposure and sky background |
 | `forecast` | null or mapping, see `forecast` | `null` |  | Fisher forecast inputs |
 
-- every kernel file is sampled at scene.grid.pixel_scale_arcsec
+- fine files use detector spacing divided by the rendering factor. The factor must divide the ray and optical quadrature counts. PointMass and SIS perturbations require native rendering
 - optical truth and model nodes fit within the focal period and meet sub-pixel Nyquist
 - wavelength_samples requires a bandpass and component SEDs
 - AB source or sky inputs require a bandpass and a collecting area
@@ -904,8 +904,8 @@ Selected by `kind: overdensity`.
 
 | key | value | default | unit | meaning |
 |---|---|---|---|---|
-| `truth` | mapping by `kind` (kernel, kernel_cube, optical), see `psf.truth` | required |  | the PSF that makes the data |
-| `model` | mapping by `kind` (matched, kernel, optical, wavefront, knowledge_error, monochromatic), see `psf.model` | `{}` |  | the PSF the analysis assumes |
+| `truth` | mapping by `kind` (kernel, kernel_cube, fine_kernel, fine_kernel_cube, optical), see `psf.truth` | required |  | the PSF that makes the data |
+| `model` | mapping by `kind` (matched, kernel, fine_kernel, fine_kernel_cube, optical, wavefront, knowledge_error, monochromatic), see `psf.model` | `{}` |  | the PSF the analysis assumes |
 
 - optical, wavefront, knowledge_error and monochromatic models need an optical truth; segment hexikes and segment draws need a hex-segmented pupil with those segments
 
@@ -933,6 +933,35 @@ Selected by `kind: kernel_cube`.
 | `pixel_scale_arcsec` | number > 0 | required | arcsec | angular sampling of every cube slice |
 | `normalize` | true or false | `true` |  | divide each slice by its sum; false preserves unit-kernel bytes |
 | `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the bytes decoded for both cube members |
+
+## psf.truth (kind: fine_kernel)
+
+Selected by `kind: fine_kernel`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npy or .npz file | required |  | fine PSF samples in the supplied detector orientation |
+| `array_key` | null or non-empty text | `null` |  | member of a .npz file (null reads kernel); null for .npy |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the file bytes, checked before the file is read |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
+
+- a .npy file takes no array_key
+
+## psf.truth (kind: fine_kernel_cube)
+
+Selected by `kind: fine_kernel_cube`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npz file | required |  | fine kernels and wavelengths_m in one .npz snapshot |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the bytes decoded for both cube members |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
 
 ## psf.truth (kind: optical)
 
@@ -1048,6 +1077,35 @@ Selected by `kind: kernel`.
 | `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the file bytes, checked before the file is read |
 
 - a .npy file takes no array_key
+
+## psf.model (kind: fine_kernel)
+
+Selected by `kind: fine_kernel`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npy or .npz file | required |  | fine PSF samples in the supplied detector orientation |
+| `array_key` | null or non-empty text | `null` |  | member of a .npz file (null reads kernel); null for .npy |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the file bytes, checked before the file is read |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
+
+- a .npy file takes no array_key
+
+## psf.model (kind: fine_kernel_cube)
+
+Selected by `kind: fine_kernel_cube`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npz file | required |  | fine kernels and wavelengths_m in one .npz snapshot |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the bytes decoded for both cube members |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
 
 ## psf.model (kind: optical)
 
@@ -1287,6 +1345,7 @@ the exposure
 | `exposure_time_s` | number > 0 | required | s | total exposure time of the summed exposures |
 | `exposure_count` | integer >= 1 | `1` |  | number of equal exposures summed into the image; read noise enters once per exposure |
 | `sky` | mapping, see `observation.sky` | required |  | the sky background |
+| `rendering` | mapping by `kind` (native, fine), see `observation.rendering` | `{}` |  | integrate light before (native) or after (fine) applying the PSF |
 
 ## observation.sky
 
@@ -1409,6 +1468,21 @@ Selected by `kind: table`.
 | `wavelength_unit` | one of: nm, angstrom, um, m | required |  | wavelength unit |
 | `quantity` | one of: fnu, flambda | required |  | spectral density convention |
 | `frame` | one of: observed, rest | `observed` |  | wavelength frame |
+
+## observation.rendering (kind: native)
+
+Selected by `kind: native` (the default).
+
+No keys.
+
+## observation.rendering (kind: fine)
+
+Selected by `kind: fine`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `factor` | integer >= 2 | required |  | convolution cells per detector pixel side |
+| `phase_yx` | pair, each number | `[0.0, 0.0]` | detector pixels | sky coordinates of the detector centre (y, x) |
 
 ## forecast
 
@@ -1820,7 +1894,7 @@ Engine configuration. Section-local rules run before these cross-section rules.
 | `observation` | mapping, see `batch.config.observation` | required |  | exposure and sky background |
 | `forecast` | null or mapping, see `batch.config.forecast` | `null` |  | Fisher forecast inputs |
 
-- every kernel file is sampled at scene.grid.pixel_scale_arcsec
+- fine files use detector spacing divided by the rendering factor. The factor must divide the ray and optical quadrature counts. PointMass and SIS perturbations require native rendering
 - optical truth and model nodes fit within the focal period and meet sub-pixel Nyquist
 - wavelength_samples requires a bandpass and component SEDs
 - AB source or sky inputs require a bandpass and a collecting area
@@ -2711,8 +2785,8 @@ Selected by `kind: overdensity`.
 
 | key | value | default | unit | meaning |
 |---|---|---|---|---|
-| `truth` | mapping by `kind` (kernel, kernel_cube, optical), see `batch.config.psf.truth` | required |  | the PSF that makes the data |
-| `model` | mapping by `kind` (matched, kernel, optical, wavefront, knowledge_error, monochromatic), see `batch.config.psf.model` | `{}` |  | the PSF the analysis assumes |
+| `truth` | mapping by `kind` (kernel, kernel_cube, fine_kernel, fine_kernel_cube, optical), see `batch.config.psf.truth` | required |  | the PSF that makes the data |
+| `model` | mapping by `kind` (matched, kernel, fine_kernel, fine_kernel_cube, optical, wavefront, knowledge_error, monochromatic), see `batch.config.psf.model` | `{}` |  | the PSF the analysis assumes |
 
 - optical, wavefront, knowledge_error and monochromatic models need an optical truth; segment hexikes and segment draws need a hex-segmented pupil with those segments
 
@@ -2740,6 +2814,35 @@ Selected by `kind: kernel_cube`.
 | `pixel_scale_arcsec` | number > 0 | required | arcsec | angular sampling of every cube slice |
 | `normalize` | true or false | `true` |  | divide each slice by its sum; false preserves unit-kernel bytes |
 | `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the bytes decoded for both cube members |
+
+## batch.config.psf.truth (kind: fine_kernel)
+
+Selected by `kind: fine_kernel`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npy or .npz file | required |  | fine PSF samples in the supplied detector orientation |
+| `array_key` | null or non-empty text | `null` |  | member of a .npz file (null reads kernel); null for .npy |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the file bytes, checked before the file is read |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
+
+- a .npy file takes no array_key
+
+## batch.config.psf.truth (kind: fine_kernel_cube)
+
+Selected by `kind: fine_kernel_cube`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npz file | required |  | fine kernels and wavelengths_m in one .npz snapshot |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the bytes decoded for both cube members |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
 
 ## batch.config.psf.truth (kind: optical)
 
@@ -2855,6 +2958,35 @@ Selected by `kind: kernel`.
 | `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the file bytes, checked before the file is read |
 
 - a .npy file takes no array_key
+
+## batch.config.psf.model (kind: fine_kernel)
+
+Selected by `kind: fine_kernel`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npy or .npz file | required |  | fine PSF samples in the supplied detector orientation |
+| `array_key` | null or non-empty text | `null` |  | member of a .npz file (null reads kernel); null for .npy |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the file bytes, checked before the file is read |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
+
+- a .npy file takes no array_key
+
+## batch.config.psf.model (kind: fine_kernel_cube)
+
+Selected by `kind: fine_kernel_cube`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `path` | path to an existing .npz file | required |  | fine kernels and wavelengths_m in one .npz snapshot |
+| `pixel_scale_arcsec` | number > 0 | required | arcsec | detector pixel scale divided by observation.rendering.factor |
+| `normalize` | true or false | `true` |  | normalize each optical kernel or each effective PSF phase to unit flux. False requires unit flux within 1e-10 |
+| `file_sha256` | null or lowercase SHA-256 hex digest | `null` |  | SHA-256 of the bytes decoded for both cube members |
+| `stage` | one of: optical_intensity, optical_power, effective | required |  | intensity per arcsec², power per fine cell, or fraction already integrated over one detector pixel |
+| `centre` | one of: symmetric | required |  | zero offset lies at the geometric centre of the supplied array |
 
 ## batch.config.psf.model (kind: optical)
 
@@ -3094,6 +3226,7 @@ the exposure
 | `exposure_time_s` | number > 0 | required | s | total exposure time of the summed exposures |
 | `exposure_count` | integer >= 1 | `1` |  | number of equal exposures summed into the image; read noise enters once per exposure |
 | `sky` | mapping, see `batch.config.observation.sky` | required |  | the sky background |
+| `rendering` | mapping by `kind` (native, fine), see `batch.config.observation.rendering` | `{}` |  | integrate light before (native) or after (fine) applying the PSF |
 
 ## batch.config.observation.sky
 
@@ -3216,6 +3349,21 @@ Selected by `kind: table`.
 | `wavelength_unit` | one of: nm, angstrom, um, m | required |  | wavelength unit |
 | `quantity` | one of: fnu, flambda | required |  | spectral density convention |
 | `frame` | one of: observed, rest | `observed` |  | wavelength frame |
+
+## batch.config.observation.rendering (kind: native)
+
+Selected by `kind: native` (the default).
+
+No keys.
+
+## batch.config.observation.rendering (kind: fine)
+
+Selected by `kind: fine`.
+
+| key | value | default | unit | meaning |
+|---|---|---|---|---|
+| `factor` | integer >= 2 | required |  | convolution cells per detector pixel side |
+| `phase_yx` | pair, each number | `[0.0, 0.0]` | detector pixels | sky coordinates of the detector centre (y, x) |
 
 ## batch.config.forecast
 

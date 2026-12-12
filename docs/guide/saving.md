@@ -7,7 +7,7 @@ checked years later without the original scripts.
 | Product | Save | Load | Format |
 |---|---|---|---|
 | Forecast | `save_forecast(result, path)` | `load_forecast(path)` | NumPy `.npz`, schema 3 |
-| Observation | `save_observation(observation, path)` | `load_observation(path)` | NumPy `.npz`, schema 1 |
+| Observation | `save_observation(observation, path)` | `load_observation(path)` | NumPy `.npz`, native schema 1 or fine schema 2 |
 | Nonlinear case | `save_case(case, path)` | `load_case(path)` | JSON, schema 2 or 3 |
 
 ```python
@@ -26,6 +26,34 @@ that carry a physical halo also validates its lensing scales and needs the suppo
 lensing dependencies. Recomputed halo scales allow relative differences up to 1e-12
 across hosts; physical inputs and file identities remain checked exactly.
 
+## Fine observation archives
+
+Native observations keep the existing schema. A fine observation stores the
+full sampled optical powers or effective pixel fractions for each distinct
+truth kernel. Its metadata includes the light-group binding, stage, centring,
+orientation, sample spacing, detector pointing, padding and sampling factor.
+The loader checks the kernel identities and response digest. It also verifies
+that the light planes sum to the total rate and that the exposure and rate
+reproduce the expected image and noise map. It needs no original PSF file.
+
+```python
+from hwoslaps import load_observation
+
+obs = load_observation("out/fine/observation.npz")
+print(obs.geometry.rendering.phase_yx)
+for kernel in obs.psfs.kernels:
+    print(kernel.stage, kernel.kernel_identity().to_mapping())
+```
+
+The kernel identity gives the **sample** spacing. The observation and PSF
+provider expose the **detector** pixel scale. For fine kernels, read
+`kernel.stage` to check whether the response includes the pixel integral
+(`effective`) or still needs it (`optical`). The separate `kind: effective`
+in `kernel.source` denotes a weighted combination of wavelengths at either stage.
+
+A saved fine observation can be inspected and plotted. Both nonlinear
+fitting entry points reject it.
+
 ## What a forecast file records
 
 `result.config` is the complete configuration, with every default filled in.
@@ -42,6 +70,7 @@ across hosts; physical inputs and file identities remain checked exactly.
 | `mask`, `positions`, `noise_covariance` | The pixels and trial positions used |
 | `halo_model`, `mass_definition`, `subhalo_redshift`, `cosmology` | The subhalo model |
 | `sampling` | The pixel sampling diagnostic |
+| `rendering` | Operator version, detector and padded shapes, and fine sampling and pointing when selected |
 | `engine` | The engine, its device and its worker settings |
 | `hwoslaps_version` | The package version |
 

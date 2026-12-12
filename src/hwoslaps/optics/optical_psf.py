@@ -1,11 +1,12 @@
-"""Detector kernels of an optical system by Fraunhofer propagation.
+"""Native and fine kernels of an optical system by Fraunhofer propagation.
 
-A kernel is the box integral of the propagated intensity over each detector pixel (an
+A native kernel is the box integral of the propagated intensity over each detector pixel (an
 ``N x N`` midpoint rule with ``N = detector_oversampling``), normalized to unit sum on its
 support. ``captured_power_fraction`` records the integrated power on that support divided by
 sampled pupil power. The sampled pupil makes the focal field periodic, so this fraction can
 include power from repeated wings and is not an infinite-plane encircled-energy estimate.
 The detector grid is built in focal-plane metres, so every wavelength lands on the same pixels.
+Fine rendering collects the focal power on a centred cell grid before the detector integral.
 
 ``check_sampling`` requires the support to fit inside one focal period and the sub-pixel step
 to meet intensity Nyquist. These basic checks do not guarantee negligible periodic-wing bias;
@@ -29,8 +30,9 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import numpy as np
 
 from ..constants import ARCSEC_PER_RAD
-from ..identity import mapping_digest
-from .kernels import DetectorPSF, deterministic_blas
+from ..identity import array_digest, mapping_digest
+from .fine import FinePSF, fine_cell_power
+from .kernels import DetectorPSF, PSFKernel, deterministic_blas
 from .pupils import Pupil, PupilSpec
 from .wavefront import WavefrontBasis, WavefrontCoefficients, validate_coefficients
 
@@ -151,13 +153,17 @@ class OpticalPSF:
 
     def __init__(self, spec: OpticalSpec, *, pupil: Pupil, basis: WavefrontBasis, pixel_scale_arcsec: float,
                  coefficients: WavefrontCoefficients, draw: WavefrontDraw | None = None,
-                 wavelengths_m: Sequence[float] | None = None) -> None:
+                 wavelengths_m: Sequence[float] | None = None, factor: int = 1) -> None:
         shape = tuple(spec.kernel_shape)
         if len(shape) != 2 or not all(_is_odd_size(n) for n in shape):
             raise ValueError(f"kernel_shape must be two odd positive integers (ny, nx), got {spec.kernel_shape!r}")
         if not (isinstance(spec.detector_oversampling, Integral) and not isinstance(spec.detector_oversampling, bool)
                 and spec.detector_oversampling >= 1):
             raise ValueError(f"detector_oversampling must be an integer >= 1, got {spec.detector_oversampling!r}")
+        if (not isinstance(factor, Integral) or isinstance(factor, bool) or factor < 1
+                or spec.detector_oversampling % factor):
+            raise ValueError("rendering factor must be a positive integer dividing detector_oversampling")
+        self._factor = int(factor)
         if pupil.spec != spec.pupil:
             raise ValueError("the pupil was built from another pupil specification")
         if basis.pupil is not pupil:
@@ -176,6 +182,10 @@ class OpticalPSF:
         validate_coefficients(coefficients, pupil.spec, "coefficients")
         self._coefficients = coefficients
         self._draw = draw
+
+    @property
+    def factor(self) -> int:
+        return self._factor
 
     @property
     def spec(self) -> OpticalSpec:
@@ -255,23 +265,28 @@ class OpticalPSF:
         supersampled = hcipy.make_supersampled_grid(self._detector_grid, self._spec.detector_oversampling)
         return hcipy.FraunhoferPropagator(self._pupil.grid, supersampled, self._focal_length_m)
 
-    def _binned_power(self, wavelength_m: float, coefficients: WavefrontCoefficients) -> Any:
-        """Detector-pixel power (flat HCIPy field, pupil-power units): the one propagation of a kernel."""
+    def _focal_power(self, wavelength_m: float, coefficients: WavefrontCoefficients) -> Any:
+        """Quadrature-cell power in HCIPy's focal row order, before a detector integral."""
         import hcipy
 
         with deterministic_blas():
             wavefront = self._basis.apply(hcipy.Wavefront(self._pupil.transmission, wavelength_m), coefficients)
-            return hcipy.subsample_field(self._propagator(wavefront).power,
-                                         subsampling=self._spec.detector_oversampling,
-                                         new_grid=self._detector_grid, statistic="sum")
+            return self._propagator(wavefront).power
+
+    def _binned_power(self, wavelength_m: float, coefficients: WavefrontCoefficients) -> Any:
+        import hcipy
+
+        return hcipy.subsample_field(self._focal_power(wavelength_m, coefficients),
+                                     subsampling=self._spec.detector_oversampling,
+                                     new_grid=self._detector_grid, statistic="sum")
 
     @functools.cached_property
     def _provider_digest(self) -> str:
         return mapping_digest(self.to_mapping())
 
     def kernel(self, wavelength_m: float | None = None, *,
-               coefficients: WavefrontCoefficients | None = None) -> DetectorPSF:
-        """The unit-sum detector kernel at ``wavelength_m`` (default: the only provider wavelength).
+               coefficients: WavefrontCoefficients | None = None) -> PSFKernel:
+        """The unit-sum detector or fine optical kernel at the specified or sole wavelength.
 
         ``coefficients`` replaces the provider's wavefront for this evaluation. The source
         records the wavelength, the provider and coefficients digests and the captured power
@@ -280,6 +295,15 @@ class OpticalPSF:
         """
         wavelength = self._wavelength(wavelength_m)
         wavefront = self._coefficients_or_own(coefficients)
+        if self.factor > 1:
+            power = np.asarray(self._focal_power(wavelength, wavefront).shaped, dtype=float)
+            values = fine_cell_power(power, oversampling=self.spec.detector_oversampling, factor=self.factor)
+            return FinePSF.from_array(values, self.pixel_scale_arcsec, factor=self.factor,
+                                      stage="optical_power", normalize=True, source={
+                "kind": "optical", "wavelength_m": wavelength, "provider_digest": self._provider_digest,
+                "coefficients_digest": wavefront.digest(), "captured_power_fraction": power.sum() / self._pupil.total_power,
+                "orientation": "hcipy_row_zero_negative_focal_y", "focal_power_sha256": array_digest(power),
+                "detector_oversampling": self.spec.detector_oversampling, "support_pixels": self.shape})
         power = self._binned_power(wavelength, wavefront)
         total = float(np.sum(power))
         if not (np.isfinite(total) and total > 0.0):
@@ -293,7 +317,7 @@ class OpticalPSF:
             "coefficients_digest": wavefront.digest(), "captured_power_fraction": total / self._pupil.total_power})
 
     def kernels(self, wavelengths_m: Sequence[float] | None = None, *,
-                coefficients: WavefrontCoefficients | None = None) -> tuple[DetectorPSF, ...]:
+                coefficients: WavefrontCoefficients | None = None) -> tuple[PSFKernel, ...]:
         """One kernel per node, on the same detector pixels, with each propagation's source record."""
         wavelengths = self._wavelengths_m if wavelengths_m is None else checked_wavelengths(wavelengths_m)
         return tuple(self.kernel(wavelength, coefficients=coefficients) for wavelength in wavelengths)
@@ -336,7 +360,7 @@ class OpticalPSF:
         """The same optics with another wavefront; shares the pupil and the basis."""
         return OpticalPSF(self._spec, pupil=self._pupil, basis=self._basis,
                           pixel_scale_arcsec=self._pixel_scale_arcsec, coefficients=coefficients,
-                          wavelengths_m=self._wavelengths_m)
+                          wavelengths_m=self._wavelengths_m, factor=self.factor)
 
     def to_mapping(self) -> dict[str, Any]:
         """The provider record: optics, sampling, wavefront and the draw that set it.
@@ -348,6 +372,7 @@ class OpticalPSF:
         pupil = self._pupil.spec
         return {
             "provider": "optical",
+            **({"fine_factor": self.factor} if self.factor > 1 else {}),
             "pupil": {"kind": pupil.kind, **dataclasses.asdict(pupil)},
             "zernike_diameter_m": self._pupil.zernike_diameter_m,
             "focal_length_m": self._focal_length_m,

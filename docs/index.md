@@ -58,6 +58,7 @@ Each example is a set of configuration files and a driver script in the reposito
 | [Monolithic telescope](examples/monolithic.md) | A circular telescope with obscuration and spiders, lens light and a signal-to-noise mask |
 | [Chromatic PSF](examples/chromatic.md) | Broadband PSFs for sources of different colours, with a convergence check |
 | [Kernel PSFs](examples/kernel_psf.md) | PSF kernel files and PSF knowledge-error areas |
+| [Fine rendering](examples/fine_rendering.md) | Compare convolution orders, subpixel phases and PSF support at fixed detector scale |
 | [Population batch](examples/population.md) | A population of lenses run as a resumable batch, with a nonlinear fit |
 
 The HWO reference uses the study's telescope, detector, band and exposure inputs with
@@ -97,6 +98,7 @@ examples/hwo
 examples/monolithic
 examples/chromatic
 examples/kernel_psf
+examples/fine_rendering
 examples/population
 ```
 
