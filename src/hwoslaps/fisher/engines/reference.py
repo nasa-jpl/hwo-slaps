@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from ...optics.fine import FinePSF
 from ...optics.kernels import DetectorPSF, KernelBinding
 from ...scene.cosmology import Cosmology
 from ...scene.halos import HaloModel, make_halo
@@ -28,16 +29,18 @@ _WORKER_LIMITER = None
 class KernelPayload:
     """Kernel bytes and group indices, without cached backend objects or mapping proxies."""
 
-    values: tuple[tuple[np.ndarray, float], ...]
+    values: tuple[tuple[np.ndarray, float] | FinePSF, ...]
     group_index: Mapping[str, int]
 
     @classmethod
     def from_binding(cls, binding: KernelBinding) -> KernelPayload:
-        return cls(tuple((kernel.kernel, kernel.pixel_scale_arcsec) for kernel in binding.kernels),
+        return cls(tuple(kernel if isinstance(kernel, FinePSF) else (kernel.kernel, kernel.pixel_scale_arcsec)
+                         for kernel in binding.kernels),
                    dict(binding.group_index))
 
     def binding(self) -> KernelBinding:
-        kernels = tuple(DetectorPSF.from_array(values, scale, normalize=False) for values, scale in self.values)
+        kernels = tuple(entry if isinstance(entry, FinePSF) else DetectorPSF.from_array(*entry, normalize=False)
+                        for entry in self.values)
         return KernelBinding(kernels, self.group_index)
 
 
@@ -185,6 +188,8 @@ class ReferenceEngine:
         record = {"kind": self.kind, "workers": self.workers,
                   "start_method": "spawn" if self.workers > 1 else "serial",
                   "native_binning": "uniform-block-mean"}
+        if self.context.model_kernels.kernels[0].factor > 1:
+            record.update(native_binning="after-psf", device="cpu")
         if (self.context.hypothesis_model.type in ("PointMass", "SIS") or any(
                 halo.model.type in ("PointMass", "SIS") for halo in self.context.smooth_scene.perturbers)):
             from ...scene.singular_integration import ATOL, MAX_CELLS, MAX_DEPTH, ORDERS, POLICY, RTOL

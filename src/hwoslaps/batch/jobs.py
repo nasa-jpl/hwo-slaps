@@ -339,6 +339,8 @@ def build_plan(spec: BatchSpec, *, frozen_members=None, frozen_arms=None, member
         for family in spec.nonlinear:
             if not _participates(family, arm):
                 continue
+            if arm.config.observation.rendering.factor > 1:
+                raise ConfigError(f'nonlinear.{family.name}', 'nonlinear fitting does not support fine rendering')
             if family.trials.aperture_einstein_radius_multiple is not None:
                 try:
                     arm.config.scene.einstein_radius()
@@ -410,8 +412,11 @@ def follow_ups(plan: BatchPlan, job: Job, output_dir: Path) -> tuple[Job | Follo
                 if domain is not None:
                     selection &= np.hypot(*(result.positions_yx - arm.config.scene.lens_centre).T) <= domain + 1e-12
                 if family.trials.support_margin_arcsec is not None:
-                    half_width = np.asarray(arm.config.scene.grid.shape) * arm.config.scene.grid.pixel_scale_arcsec / 2
-                    selection &= np.all(np.abs(result.positions_yx) <= half_width - family.trials.support_margin_arcsec, axis=1)
+                    grid = arm.config.scene.grid
+                    half_width = np.asarray(grid.shape) * grid.pixel_scale_arcsec / 2
+                    origin = arm.config.observation.rendering.origin(grid)
+                    selection &= np.all(np.abs(result.positions_yx - origin)
+                                        <= half_width - family.trials.support_margin_arcsec, axis=1)
                 for mass in family.trials.masses_msun:
                     row = list(result.masses_msun).index(mass)
                     failure_id = f'members/{arm.member.run_name}/{arm.name}/followup/{family.name}/m{text_digest(float(mass).hex())[:16]}'

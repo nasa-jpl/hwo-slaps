@@ -13,6 +13,7 @@ from ..statistics import BankReductions, SignalBankResult, residual_blocks
 from .base import BankAccumulator, EngineContext, checked_positions
 from .fft import convolution_fft_shape
 from .jax_profiles import build_light_evaluator, verification_points
+from ...optics.fine import FinePSF
 from ...scene.halo_numerics import spherical_deflections
 
 
@@ -61,7 +62,18 @@ class JaxTemplateEngine:
         self._truth_slots = None if context.truth_kernels is None else self._kernel_slots(context.truth_kernels)
         self._radial_tables: OrderedDict[float, Any] = OrderedDict()
         self._coords, self._alpha_macro_fit = jnp.asarray(coordinates), jnp.asarray(macro)
-        self._mu0_flat = jnp.asarray(np.asarray(context.mean_model_adu, dtype=float).reshape(-1))
+        self._device = self._coords.device
+        self._smooth_cells = None
+        self._bias_adu = None
+        if self._geometry.rendering.factor > 1:
+            # The lens-plane halo changes only source light. Subtract on the same
+            # lattice before the linear response, so a vanishing source gives
+            # exactly zero even in front of bright, mismatched lens light.
+            self._smooth_cells = jax.jit(self._images)(jnp.zeros_like(self._coords))
+            if context.mismatched:
+                self._bias_adu = jnp.asarray(context.bias_adu)
+        self._mu0_flat = None if self._smooth_cells is not None else jnp.asarray(
+            np.asarray(context.mean_model_adu, dtype=float).reshape(-1))
         self._mask_flat_idx = jnp.asarray(np.flatnonzero(context.data_space.mask.reshape(-1)))
         self._scale_source = float(context.exposure.exposure_time_s)
         self._gain = float(context.exposure.detector.gain_e_per_adu)
@@ -87,10 +99,8 @@ class JaxTemplateEngine:
             groups = tuple(key for key in self._light_evaluators if binding.group_index[key] == index)
             if not groups:
                 continue
-            shape = convolution_fft_shape(self._shape_render, kernel.shape)
-            slots.append((jnp.asarray(np.fft.rfft2(kernel.kernel, s=shape)),
-                          kernel.shape[0] // 2 + self._geometry.padding[0],
-                          kernel.shape[1] // 2 + self._geometry.padding[1], shape, groups))
+            shape = convolution_fft_shape(self._geometry.light_shape, kernel.shape)
+            slots.append((jnp.asarray(np.fft.rfft2(kernel.kernel, s=shape)), kernel, shape, groups))
         return tuple(slots)
 
     def _images(self, alpha_sub):
@@ -101,19 +111,27 @@ class JaxTemplateEngine:
             brightness = jnp.zeros(traced.shape[0])
             for evaluator in evaluators:
                 brightness = brightness + evaluator(traced)
-            image = brightness.reshape(n_pix, self._sub_per_pix).mean(axis=1)
-            images[group] = image.reshape(self._shape_render)
+            if self._geometry.rendering.factor > 1:
+                images[group] = self._geometry.cell_means(brightness)
+            else:
+                image = brightness.reshape(n_pix, self._sub_per_pix).mean(axis=1)
+                images[group] = image.reshape(self._shape_render)
         return images
 
     def _convolution(self, images, slots):
         terms = []
-        for kernel_fft, crop_y, crop_x, shape, groups in slots:
+        for kernel_fft, kernel, shape, groups in slots:
             image = images[groups[0]]
             for group in groups[1:]:
                 image = image + images[group]
             image_fft = jnp.fft.rfft2(image, s=shape)
             convolved = jnp.fft.irfft2(image_fft * kernel_fft, s=shape)
-            terms.append(convolved[crop_y:crop_y + self._shape_native[0], crop_x:crop_x + self._shape_native[1]])
+            if isinstance(kernel, FinePSF):
+                terms.append(kernel.readout(convolved, self._shape_native, self._geometry.padding))
+            else:
+                crop_y = kernel.shape[0] // 2 + self._geometry.padding[0]
+                crop_x = kernel.shape[1] // 2 + self._geometry.padding[1]
+                terms.append(convolved[crop_y:crop_y + self._shape_native[0], crop_x:crop_x + self._shape_native[1]])
         total = terms[0]
         for term in terms[1:]:
             total = total + term
@@ -123,6 +141,17 @@ class JaxTemplateEngine:
         delta = self._coords - position_yx[None, :]
         alpha_sub = spherical_deflections(self.context.hypothesis_model.type, delta, alpha_radial, jnp)
         images = self._images(alpha_sub)
+        if self._smooth_cells is not None:
+            changes = {key: image - self._smooth_cells[key] for key, image in images.items()}
+
+            def template(slots):
+                rate = self._convolution(changes, slots)
+                return rate.reshape(-1)[self._mask_flat_idx] * self._scale_source / self._gain
+
+            signal = template(self._model_slots)
+            if self._truth_slots is None:
+                return signal
+            return jnp.stack((signal, template(self._truth_slots) + self._bias_adu), axis=0)
         model = self._convolution(images, self._model_slots)
         mu_model = model.reshape(-1) * self._scale_source / self._gain + self._model_constant
         signal = (mu_model - self._mu0_flat)[self._mask_flat_idx]
@@ -240,9 +269,13 @@ class JaxTemplateEngine:
             return dict(self._integrated_reference.describe()) | {
                 "requested_kind": self.kind, "execution_route": "shared-adaptive-singular-brightness",
                 "device": "cpu", "jax_accelerated": False}
-        return {"kind": self.kind, "batch_size": self.batch_size, "radial_samples": 0,
+        record = {"kind": self.kind, "batch_size": self.batch_size, "radial_samples": 0,
                 "halo_evaluation": "analytic-profile-specific", "native_binning": "uniform-block-mean",
                 "device": str(jax.devices()[0]), "projection": self.context.data_space.whitener.mode}
+        if self._geometry.rendering.factor > 1:
+            record.update(native_binning="after-psf", jax_accelerated=True, execution_route="fine-linear-fft",
+                          device=str(self._device), platform=self._device.platform)
+        return record
 
     def close(self) -> None:
         if self._closed:
@@ -260,6 +293,6 @@ class JaxTemplateEngine:
         self._model_slots = self._truth_slots = ()
         for name in ("_coords", "_alpha_macro_fit", "_log_radii", "_mu0_flat", "_mask_flat_idx",
                      "_model_constant", "_truth_constant", "_sigma_masked", "_basis_data", "_basis_prior",
-                     "_bias_whitened"):
+                     "_bias_whitened", "_smooth_cells", "_bias_adu"):
             setattr(self, name, None)
         self._closed = True

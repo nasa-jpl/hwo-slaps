@@ -102,6 +102,8 @@ class EngineConfig:
             return {"file_sha256": file_digest(path) if manifest is None else manifest[path]}
         values = ROOT_TABLE.digest_record(self._values, record)
         del values["run_name"]
+        if self.observation.rendering.factor > 1:
+            values["observation"]["rendering"] = self.observation.rendering.to_mapping()
         return values
 
     def digest(self) -> str:
@@ -197,6 +199,10 @@ def parse_config(mapping: Mapping[str, Any], *, base_dir: ConfigPath | None = No
         forecast=None if values["forecast"] is None else ForecastSpec.from_values(values["forecast"]),
         _values=values,
     )
+    # Adding a default response must not invalidate existing scientific identities,
+    # replay YAML, or frozen native batch specifications.
+    if values["observation"]["rendering"]["kind"] == "native":
+        del values["observation"]["rendering"]
     config = object.__new__(EngineConfig)
     for name, value in sections.items():
         object.__setattr__(config, name, value)

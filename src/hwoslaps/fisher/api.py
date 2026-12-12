@@ -18,14 +18,15 @@ from ..config.schema import ConfigSource, EngineConfig, resolve_config
 from ..identity import array_digest, json_ready, validate_file_manifest, validate_loaded_file
 from ..observation.normalization import resolve_observing
 from ..observation.observation import Observation, observe
+from ..optics.fine import FinePSF
 from ..scene.builder import Scene, build_scene, native_sampling_variation
 from ..scene.cosmology import Cosmology
 from ..scene.critical_curve import effective_einstein_radius
 from ..scene.halos import Halo, make_halo
 from ..scene.image_source import frozen_value, load_scene_image_assets
 from ..scene.perturbers import realize_perturbers
-from ..scene.rendering import response_identity
-from ..scene.spec import SceneSpec, pixel_centres_yx
+from ..scene.rendering import RenderGeometry, response_identity
+from ..scene.spec import SceneSpec
 from ..scene.subhalo import validate_named_radius
 from ..spectra.bandpass import build_bandpass
 from .data_space import (DataSpace, all_pixels_mask, annulus_mask, build_data_space,
@@ -127,14 +128,27 @@ class PreparedForecast:
                          source_redshift=spec.source.redshift, cosmology=self.scene.cosmology)
 
     def validate_identity(self) -> None:
+        obs = self.observation
+        if (obs.kind != "expected" or obs.subhalo is not None or obs.exposure != self.renderer.exposure
+                or obs.config_digest != self.record["config_digest"]):
+            raise ValueError("the observation is not the smooth baseline of this preparation")
+        if self.renderer.geometry.to_mapping() != json_ready(self.record["rendering"]):
+            raise ValueError("the render geometry changed; prepare the forecast again")
+        if self._config.observation.rendering.factor > 1:
+            if obs.geometry != self.renderer.geometry or obs.response_digest() != self.record["baseline_digest"]:
+                raise ValueError("the fine observation differs from the prepared baseline")
         for side, binding in (("truth", self.psfs.truth_kernels), ("model", self.psfs.model_kernels)):
             recorded = self.record[side + "_kernels"]
             if binding.to_mapping() != json_ready(recorded):
                 raise ValueError(f"the {side} kernel changed; prepare the forecast again")
             for index, kernel in enumerate(binding.kernels):
                 recorded_digest = self.record[side + "_convolver_digests"][index]
-                if any(array_digest(np.asarray(convolver.kernel.native)) != recorded_digest
-                       for convolver in kernel.convolvers()):
+                if isinstance(kernel, FinePSF):
+                    changed = array_digest(kernel.kernel) != recorded_digest
+                else:
+                    changed = any(array_digest(np.asarray(convolver.kernel.native)) != recorded_digest
+                                  for convolver in kernel.convolvers())
+                if changed:
                     raise ValueError(f"the {side} convolver kernel {index} changed; prepare the forecast again")
         validate_file_manifest(self.record["file_digests"])
 
@@ -172,16 +186,25 @@ def _mask(spec: Any, scene: Scene, observation: Observation, psfs: PsfPair) -> n
         source_adu = observation.exposure.signal_adu(observation.light_rate_by_plane_e_per_s["source"])
         return source_snr_mask(source_adu, observation.noise_map_adu, spec.snr_min)
     if spec.kind == "annulus":
-        y, x = pixel_centres_yx(shape, scene.pixel_scale_arcsec)
+        y, x = observation.pixel_centres_yx()
         centre = scene.spec.lens_centre if spec.about == "lens" else grid_centre_yx(y, x)
         return annulus_mask(y, x, centre_yx=centre, inner_arcsec=spec.inner_arcsec, outer_arcsec=spec.outer_arcsec)
-    kernel_shape = tuple(max(kernel.shape[axis] for kernel in psfs.model_kernels.kernels) for axis in (0, 1))
+    kernel_shape = tuple(2 * max(kernel.padding[axis] for kernel in psfs.model_kernels.kernels) + 1
+                         for axis in (0, 1))
     return psf_border_mask(shape, kernel_shape)
+
+
+def _convolver_digest(kernel):
+    if isinstance(kernel, FinePSF):
+        return array_digest(kernel.kernel)
+    return array_digest(np.asarray(kernel.convolver().kernel.native))
 
 
 def _constant(renderer: SceneRenderer, scene: Scene, binding: Any) -> float | np.ndarray:
     offset = renderer.exposure.background_adu
-    if not scene.spec.lens.light:
+    if not scene.spec.lens.light or renderer.geometry.rendering.factor > 1:
+        # On the fine path the JAX templates use source differences and the
+        # prepared smooth bias. Invariant lens light cancels before convolution.
         return offset
     return offset + renderer.exposure.signal_adu(renderer.light_rate(scene, binding, planes=("lens",)))
 
@@ -237,11 +260,13 @@ def prepare_forecast(config: ConfigSource, *, execution: Execution = Execution()
     for path, digest in setup.file_digests.items():
         validate_loaded_file(path, digest, file_digests)
     perturbers = realize_perturbers(setup.scene, cosmology, seed=resolved.seed)
-    smooth = build_scene(setup.scene, cosmology, subhalo=None, perturbers=perturbers, assets=assets, loaded_seds=setup.loaded_seds)
-    sampling = native_sampling_variation(smooth)
+    rendering = resolved.observation.rendering
     psfs = bind_psfs(resolved, setup.scene, setup.instrument, truth=truth, loaded_seds=setup.loaded_seds)
-    from ..scene.rendering import RenderGeometry
-    geometry = RenderGeometry.from_bindings(setup.scene.grid, psfs.truth_kernels, psfs.model_kernels)
+    geometry = RenderGeometry.from_bindings(setup.scene.grid, psfs.truth_kernels, psfs.model_kernels,
+                                            rendering=rendering)
+    smooth = build_scene(setup.scene, cosmology, subhalo=None, perturbers=perturbers, assets=assets,
+                         loaded_seds=setup.loaded_seds, geometry=geometry)
+    sampling = native_sampling_variation(smooth)
     observation = observe(smooth, psfs.truth_kernels, setup.exposure, config_digest=config_digest,
                           photometry=setup.photometry, sampling=sampling, geometry=geometry)
     renderer = SceneRenderer(setup.scene, cosmology, perturbers, setup.exposure, assets=assets,
@@ -258,7 +283,8 @@ def prepare_forecast(config: ConfigSource, *, execution: Execution = Execution()
     design = build_nuisance_design(parameters, renderer=renderer, smooth_scene=smooth, psfs=psfs)
     workspace = ProfileLikelihoodWorkspace(data_space.whiten(data_space.design(design.images)),
                                            design.prior_precision, design.names)
-    bias = data_space.whiten(data_space.flatten(observation.expected_adu - mean_model)) if psfs.mismatched else None
+    bias_adu = data_space.flatten(observation.expected_adu - mean_model) if psfs.mismatched else None
+    bias = data_space.whiten(bias_adu) if psfs.mismatched else None
     hypothesis_redshift = setup.scene.lens.redshift if setup.scene.subhalo_redshift is None else setup.scene.subhalo_redshift
     model_constant = _constant(renderer, smooth, psfs.model_kernels)
     truth_constant = _constant(renderer, smooth, psfs.truth_kernels) if psfs.mismatched else model_constant
@@ -269,16 +295,16 @@ def prepare_forecast(config: ConfigSource, *, execution: Execution = Execution()
                             exposure=setup.exposure, mean_model_adu=mean_model, data_space=data_space,
                             workspace=workspace, bias_whitened=bias, lens_centre_yx=setup.scene.lens_centre,
                             domain_radius_arcsec=positions.domain_radius_arcsec, model_constant_adu=model_constant,
-                            truth_constant_adu=truth_constant)
+                            truth_constant_adu=truth_constant, bias_adu=bias_adu)
     record = {"config_digest": config_digest, "comparison_digest": comparison_digest, "rendering": geometry.to_mapping(),
               "file_digests": file_digests, "psf_relation": psfs.relation,
               "truth_kernels": psfs.truth_kernels.to_mapping(), "model_kernels": psfs.model_kernels.to_mapping(),
-              "truth_convolver_digests": [array_digest(np.asarray(kernel.convolver().kernel.native))
-                                           for kernel in psfs.truth_kernels.kernels],
-              "model_convolver_digests": [array_digest(np.asarray(kernel.convolver().kernel.native))
-                                           for kernel in psfs.model_kernels.kernels],
+              "truth_convolver_digests": [_convolver_digest(kernel) for kernel in psfs.truth_kernels.kernels],
+              "model_convolver_digests": [_convolver_digest(kernel) for kernel in psfs.model_kernels.kernels],
               "nuisance_names": list(design.names), "mask_digest": data_space.digest(),
               "pixel_count": data_space.pixel_count, "sampling": dict(observation.sampling)}
+    if rendering.factor > 1:
+        record["baseline_digest"] = observation.response_digest()
     validate_psf_pair_files(psfs, file_digests)
     engine = make_engine(execution.engine, context, execution)
     prepared = PreparedForecast(resolved, smooth, psfs, observation, positions, renderer, data_space,
@@ -317,6 +343,9 @@ def _provenance(prepared: PreparedForecast, positions: PositionSet) -> dict[str,
         "statistic": {"name": "profiled_linear_gaussian_q", "amplitude": "signed_profiled_linear",
                       "nuisances": "first_order", "q": "one_sided_positive_amplitude"},
     }
+    if prepared.observation.geometry is not None:
+        comparison_inputs["fitted_psf_binding"] = prepared.psfs.model_kernels.to_mapping()
+        comparison_inputs["detector_geometry"]["phase_yx"] = list(prepared.observation.geometry.rendering.phase_yx)
     return {key: json_ready(prepared.record[key]) for key in ("config_digest", "comparison_digest", "file_digests", "sampling")} | {
         "truth_kernels": prepared.psfs.truth_kernels.to_mapping(), "model_kernels": prepared.psfs.model_kernels.to_mapping(),
         "psf_relation": prepared.psfs.relation, "knowledge_error": None if draw is None else draw.to_mapping(),

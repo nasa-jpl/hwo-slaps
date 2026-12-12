@@ -2,6 +2,7 @@
 from importlib import import_module
 
 _PUBLIC_API = {
+    "FinePSF": ("fine", "FinePSF"),
     "DetectorPSF": ("kernels", "DetectorPSF"),
     "KernelBinding": ("kernels", "KernelBinding"),
     "PSFProvider": ("providers", "PSFProvider"),

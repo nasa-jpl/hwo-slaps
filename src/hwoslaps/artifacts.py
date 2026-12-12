@@ -2,6 +2,7 @@
 
 Forecast NPZ schema 3 records the arrays and layout of a ForecastResult. Observation
 NPZ schema 1 records detector images, exposure, distinct kernels and fiducial sampling.
+Observation schema 2 also records fine sampling, pointing and the complete fine response.
 Case JSON schemas 2 and 3 record matched and independent nonlinear results. Loaders accept only these
 versions and never unpickle. Equal NPZ content has equal ZIP timestamps and bytes.
 """
@@ -281,7 +282,7 @@ def load_forecast(path) -> ForecastResult:
 
 
 def save_observation(observation: Observation, path) -> Path:
-    """Publish a version-1 detector observation NPZ without overwriting a file.
+    """Publish a native (v1) or fine (v2) detector observation without overwriting a file.
 
     Parameters
     ----------
@@ -304,7 +305,8 @@ def save_observation(observation: Observation, path) -> Path:
     for key in ("data_digest", "expected_digest", "noise_map_digest", "sampling"):
         del metadata[key]
     from ._version import __version__
-    metadata.update(schema="hwoslaps.observation", version=1, hwoslaps_version=__version__)
+    metadata.update(schema="hwoslaps.observation", version=1 if observation.geometry is None else 2,
+                    hwoslaps_version=__version__)
     members = {"metadata_json": np.asarray(canonical_json(metadata)),
                "sampling_json": np.asarray(canonical_json(observation.sampling)),
                "expected_adu": observation.expected_adu, "noise_map_adu": observation.noise_map_adu,
@@ -324,7 +326,7 @@ def load_observation(path) -> Observation:
     Parameters
     ----------
     path : path-like
-        Version-1 observation NPZ filename.
+        Version-1 or version-2 observation NPZ filename.
 
     Returns
     -------
@@ -353,22 +355,45 @@ def _observation_from_members(members: dict[str, np.ndarray]) -> Observation:
     from .observation.expected import Exposure
     from .observation.normalization import PhotometryRecord
     from .observation.observation import Observation
+    from .optics.fine import FineKernelIdentity, FinePSF
     from .optics.kernels import DetectorPSF, KernelBinding
     from .scene.halos import Halo
+    from .scene.rendering import RenderGeometry, RenderingSpec
     from .scene.spec import GridSpec
     metadata = _json_member(members, "metadata_json")
-    _keys(metadata, ("schema", "version", "kind", "noise_seed", "grid", "exposure", "kernels",
-                     "subhalo", "config_digest", "photometry", "hwoslaps_version"), "observation metadata")
-    if metadata["schema"] != "hwoslaps.observation" or type(metadata["version"]) is not int or metadata["version"] != 1:
+    if not isinstance(metadata, dict):
+        raise ValueError("invalid observation metadata")
+    version = metadata.get("version")
+    if metadata.get("schema") != "hwoslaps.observation" or type(version) is not int or version not in (1, 2):
         raise ValueError("unsupported observation artifact schema")
+    extra = ("rendering", "response_sha256") if version == 2 else ()
+    _keys(metadata, ("schema", "version", "kind", "noise_seed", "grid", "exposure", "kernels",
+                     "subhalo", "config_digest", "photometry", "hwoslaps_version", *extra), "observation metadata")
+    grid = metadata["grid"]
+    _keys(grid, ("shape", "pixel_scale_arcsec", "over_sample_size"), "observation grid")
+    detector_grid = GridSpec(tuple(grid["shape"]), grid["pixel_scale_arcsec"], grid["over_sample_size"])
+    geometry = None
+    if version == 2:
+        render = metadata["rendering"]
+        if not isinstance(render, dict) or not {"factor", "phase_yx", "padding_yx"} <= render.keys():
+            raise ValueError("invalid fine observation geometry")
+        geometry = RenderGeometry(detector_grid, render["padding_yx"], RenderingSpec(render["factor"], render["phase_yx"]))
+        if geometry.rendering.factor == 1 or geometry.to_mapping() != render:
+            raise ValueError("inconsistent fine observation geometry")
     binding = metadata["kernels"]
     _keys(binding, ("kernels", "groups"), "kernel binding")
     kernels = []
     for index, record in enumerate(binding["kernels"]):
         _keys(record, ("identity", "source"), "kernel record")
         identity = record["identity"]
-        kernel = DetectorPSF.from_array(_float_array(members, f"kernel_{index}"), identity["pixel_scale_arcsec"],
-                                        normalize=False, source=record["source"])
+        values = _float_array(members, f"kernel_{index}")
+        if version == 2:
+            fine_identity = FineKernelIdentity.from_mapping(identity)
+            kernel = FinePSF(values, detector_grid.pixel_scale_arcsec, record["source"],
+                             geometry.rendering.factor, fine_identity.stage)
+        else:
+            kernel = DetectorPSF.from_array(values, identity["pixel_scale_arcsec"], normalize=False,
+                                            source=record["source"])
         if kernel.kernel_identity().to_mapping() != identity:
             raise ValueError(f"kernel_{index} does not match its recorded identity")
         kernels.append(kernel)
@@ -379,8 +404,6 @@ def _observation_from_members(members: dict[str, np.ndarray]) -> Observation:
         required.add("data_adu")
     if members.keys() != required and members.keys() != required | {"light__lens_e_per_s"}:
         raise ValueError("invalid observation artifact member set")
-    grid = metadata["grid"]
-    _keys(grid, ("shape", "pixel_scale_arcsec", "over_sample_size"), "observation grid")
     exposure = metadata["exposure"]
     _keys(exposure, ("detector", "exposure_time_s", "exposure_count", "sky_rate_e_per_s"), "exposure")
     detector = exposure["detector"]
@@ -396,13 +419,15 @@ def _observation_from_members(members: dict[str, np.ndarray]) -> Observation:
             raise ValueError("source-only observation rates disagree")
         by_plane["source"] = total
     photometry = metadata["photometry"]
-    return Observation(metadata["kind"], _float_array(members, "data_adu") if metadata["kind"] == "noisy" else expected,
-                       expected, _float_array(members, "noise_map_adu"), total, by_plane,
-                       GridSpec(tuple(grid["shape"]), grid["pixel_scale_arcsec"], grid["over_sample_size"]),
-                       response, psfs, metadata["noise_seed"],
-                       None if metadata["subhalo"] is None else Halo.from_mapping(metadata["subhalo"]),
-                       metadata["config_digest"], None if photometry is None else PhotometryRecord(**photometry),
-                       _json_member(members, "sampling_json"))
+    observation = Observation(
+        metadata["kind"], _float_array(members, "data_adu") if metadata["kind"] == "noisy" else expected,
+        expected, _float_array(members, "noise_map_adu"), total, by_plane, detector_grid, response, psfs,
+        metadata["noise_seed"], None if metadata["subhalo"] is None else Halo.from_mapping(metadata["subhalo"]),
+        metadata["config_digest"], None if photometry is None else PhotometryRecord(**photometry),
+        _json_member(members, "sampling_json"), geometry)
+    if version == 2 and observation.response_digest() != metadata["response_sha256"]:
+        raise ValueError("fine observation response does not match its recorded identity")
+    return observation
 
 
 def save_case(result: CaseResult, path) -> Path:

@@ -34,13 +34,14 @@ from .cosmology import Cosmology
 from .halos import Halo
 from .image_source import ImageAsset
 from .profiles import PROFILE_TYPES, instantiate
+from .rendering import RenderGeometry
 from ..spectra.sed import SED
 from .spec import ComponentSpec, GridSpec, LightGroup, SceneSpec
 
 __all__ = ["Scene", "build_scene", "native_sampling_variation", "render_component_unlensed",
            "over_sampled_grid", "native_light_array"]
 
-_GRID_TEMPLATES: OrderedDict[tuple[tuple[int, int], float, int], Any] = OrderedDict()
+_GRID_TEMPLATES: OrderedDict[tuple[tuple[int, int], float, int, tuple[float, float]], Any] = OrderedDict()
 _GRID_TEMPLATE_LIMIT = 4
 
 
@@ -60,6 +61,7 @@ class Scene:
     light_groups: Mapping[str, LightGroup]
     light_images: Mapping[str, np.ndarray]
     light_profiles: Mapping[str, tuple[Any, ...]]
+    geometry: RenderGeometry | None = None
 
     @property
     def plane_count(self) -> int:
@@ -93,7 +95,7 @@ def _set_writeable(value: Any, writeable: bool, seen: set[int]) -> None:
             _set_writeable(item, writeable, seen)
 
 
-def over_sampled_grid(grid: GridSpec) -> Any:
+def over_sampled_grid(grid: GridSpec, *, origin: tuple[float, float] = (0.0, 0.0)) -> Any:
     """A detached AutoLens ``Grid2D`` of the grid spec.
 
     ``Grid2D.uniform`` builds the uniform sub-pixel grid with a Python loop over pixels, which
@@ -102,10 +104,10 @@ def over_sampled_grid(grid: GridSpec) -> Any:
     """
     import autolens as al
 
-    key = (tuple(grid.shape), float(grid.pixel_scale_arcsec), int(grid.over_sample_size))
+    key = (tuple(grid.shape), float(grid.pixel_scale_arcsec), int(grid.over_sample_size), origin)
     template = _GRID_TEMPLATES.pop(key, None)
     if template is None:
-        template = al.Grid2D.uniform(shape_native=key[0], pixel_scales=key[1], over_sample_size=key[2])
+        template = al.Grid2D.uniform(shape_native=key[0], pixel_scales=key[1], over_sample_size=key[2], origin=origin)
         _set_writeable(template, False, set())
     _GRID_TEMPLATES[key] = template
     while len(_GRID_TEMPLATES) > _GRID_TEMPLATE_LIMIT:
@@ -135,7 +137,8 @@ def native_light_array(image: Any) -> np.ndarray:
 
 
 def build_scene(spec: SceneSpec, cosmology: Cosmology, *, subhalo: Halo | None, perturbers: Sequence[Halo] = (),
-                assets: Mapping[str, ImageAsset] | None = None, loaded_seds: Mapping[str, SED] | None = None) -> Scene:
+                assets: Mapping[str, ImageAsset] | None = None, loaded_seds: Mapping[str, SED] | None = None,
+                geometry: RenderGeometry | None = None) -> Scene:
     """Build the tracer and light images of ``spec`` with ``subhalo`` (or none) and the realized perturbers.
 
     ``assets`` maps an absolute asset path to its loaded ``ImageAsset``; when given, no file is read.
@@ -183,7 +186,10 @@ def build_scene(spec: SceneSpec, cosmology: Cosmology, *, subhalo: Halo | None, 
     attributes["source"], redshifts["source"] = source_light, spec.source.redshift
     galaxies = {name: al.Galaxy(redshift=redshifts[name], **profiles) for name, profiles in attributes.items()}
 
-    grid = over_sampled_grid(spec.grid)
+    if geometry is not None and geometry.detector != spec.grid:
+        raise ValueError("render geometry and scene detector differ")
+    origin = geometry.rendering.origin(spec.grid) if geometry is not None else (0., 0.)
+    grid = over_sampled_grid(spec.grid, origin=origin)
     tracer = al.Tracer(galaxies=list(galaxies.values()), cosmology=cosmology.autogalaxy())
     groups = spec.light_groups(loaded_seds=loaded_seds)
     if set(groups) <= {"lens", "source"}:
@@ -219,7 +225,19 @@ def build_scene(spec: SceneSpec, cosmology: Cosmology, *, subhalo: Halo | None, 
             raise ValueError(f"the {key} light image has non-finite values")
     return Scene(spec=spec, cosmology=cosmology, subhalo=subhalo, perturbers=perturbers, grid=grid, tracer=tracer,
                  light_groups=groups, light_images=types.MappingProxyType(images),
-                 light_profiles=types.MappingProxyType(light_profiles))
+                 light_profiles=types.MappingProxyType(light_profiles), geometry=geometry)
+
+
+def group_samples(scene: Scene, traced, key: str) -> np.ndarray:
+    """Unbinned brightness in AutoArray's per-pixel ray order, in native pixel rate units."""
+    group = scene.light_groups[key]
+    redshift = getattr(scene.spec, group.plane).redshift
+    sub_grid = traced[scene.tracer.plane_redshifts.index(redshift)].over_sampled
+    samples = sum(np.asarray(profile.image_2d_from(grid=sub_grid), dtype=float)
+                  for profile in scene.light_profiles[key])
+    if not np.all(np.isfinite(samples)):
+        raise ValueError(f"light group {key!r} has non-finite uniform sampling values")
+    return samples
 
 
 def native_sampling_variation(scene: Scene) -> Mapping[str, float | None]:
@@ -237,7 +255,6 @@ def native_sampling_variation(scene: Scene) -> Mapping[str, float | None]:
     policies = response_identity(scene, {})["light_integration"]
     traced = None
     samples_per_pixel = scene.spec.grid.over_sample_size**2
-    redshifts = {"lens": scene.spec.lens.redshift, "source": scene.spec.source.redshift}
     variations = {}
     for key, group in scene.light_groups.items():
         if policies[group.plane]["policy"] != "uniform_subpixel_mean":
@@ -245,11 +262,7 @@ def native_sampling_variation(scene: Scene) -> Mapping[str, float | None]:
             continue
         if traced is None:
             traced = scene.tracer.traced_grid_2d_list_from(grid=scene.grid)
-        sub_grid = traced[scene.tracer.plane_redshifts.index(redshifts[group.plane])].over_sampled
-        samples = sum(np.asarray(profile.image_2d_from(grid=sub_grid), dtype=float)
-                      for profile in scene.light_profiles[key]).reshape(-1, samples_per_pixel)
-        if not np.all(np.isfinite(samples)):
-            raise ValueError(f"light group {key!r} has non-finite uniform sampling values")
+        samples = group_samples(scene, traced, key).reshape(-1, samples_per_pixel)
         means = samples.mean(axis=1, keepdims=True)
         power = float(np.sum(means**2)) * samples_per_pixel
         if power == 0.0:
@@ -259,9 +272,10 @@ def native_sampling_variation(scene: Scene) -> Mapping[str, float | None]:
     return types.MappingProxyType(variations)
 
 
-def render_component_unlensed(component: ComponentSpec, grid: GridSpec, *, assets: Mapping[str, ImageAsset] | None = None) -> np.ndarray:
+def render_component_unlensed(component: ComponentSpec, grid: GridSpec, *, assets: Mapping[str, ImageAsset] | None = None,
+                              origin: tuple[float, float] = (0., 0.)) -> np.ndarray:
     """A light component on the over-sampled grid without lensing, block-meaned: e-/s per pixel."""
     if component.role != "light":
         raise ValueError(f"component {component.name!r} is a {component.role} component; only light renders")
     (profile,) = instantiate(component, assets=assets).values()
-    return native_light_array(profile.image_2d_from(grid=over_sampled_grid(grid)))
+    return native_light_array(profile.image_2d_from(grid=over_sampled_grid(grid, origin=origin)))

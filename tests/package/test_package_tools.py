@@ -16,5 +16,8 @@ def test_forecast_timing_script_reports_the_minimal_forecast(tmp_path):
                                cwd=tmp_path, capture_output=True, text=True, timeout=300, check=True)
     record = json.loads(completed.stdout)
     assert record["engine"]["kind"] == "reference" and record["nodes"] > 0
+    assert record["rendering"]["operator"] == "native_binned_psf_padded_v1"
+    assert record["peak_rss_bytes"] is None or record["peak_rss_bytes"] > 0
+    assert record["jax_allocator_peak_bytes"] is None
     assert set(record["seconds"]) == {"prepare", "forecast_first", "forecast_repeat"}
     assert not any(tmp_path.iterdir())

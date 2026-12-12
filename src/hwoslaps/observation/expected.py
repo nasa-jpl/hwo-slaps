@@ -17,10 +17,11 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from ..instrument import Detector, check_finite_number
+from ..optics.fine import FinePSF
 from ..optics.kernels import PIXEL_SCALE_ATOL_ARCSEC
 
 if TYPE_CHECKING:
-    from ..optics.kernels import DetectorPSF, KernelBinding
+    from ..optics.kernels import PSFKernel, KernelBinding
     from ..scene.spec import LightGroup
 
 __all__ = ["Exposure", "Plane", "convolve_light", "convolve_scene_light"]
@@ -124,7 +125,8 @@ def convolve_light(light_images: Mapping[str, np.ndarray], groups: Mapping[str, 
                    kernels: KernelBinding, pixel_scale_arcsec: float) -> dict[Plane, np.ndarray]:
     """Convolved light rate of each plane, e-/s per pixel.
 
-    The light groups are partitioned by (plane, kernel index), in the order of their first
+    Input images hold mean brightness in native pixel rate units, one value per
+    convolution cell. The light groups are partitioned by (plane, kernel index), in the order of their first
     group in ``groups``. A partition's images are summed in group order (a one-group
     partition uses its image unchanged) and convolved once with the kernel's cached
     convolver; the partitions of a plane are summed in the same order. One plane lit through
@@ -166,7 +168,10 @@ def convolve_light(light_images: Mapping[str, np.ndarray], groups: Mapping[str, 
     return rates
 
 
-def _convolve(image: np.ndarray, kernel: DetectorPSF, pixel_scale_arcsec: float) -> np.ndarray:
+def _convolve(image: np.ndarray, kernel: PSFKernel, pixel_scale_arcsec: float) -> np.ndarray:
+    if isinstance(kernel, FinePSF):
+        return kernel.convolve(image)
+
     import autoarray as aa
 
     mask = aa.Mask2D.all_false(shape_native=image.shape, pixel_scales=pixel_scale_arcsec)

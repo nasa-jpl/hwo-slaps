@@ -8,6 +8,20 @@ from hwoslaps.plotting import plot_observation
 pytestmark = pytest.mark.backend
 
 
+def test_fine_plot_uses_true_detector_pointing_and_kernel_spacing(plt, minimal_mapping):
+    from hwoslaps import simulate
+    from hwoslaps.plotting import plot_kernel
+
+    minimal_mapping["observation"]["rendering"] = {"kind": "fine", "factor": 2, "phase_yx": [1., -.5]}
+    minimal_mapping["psf"]["truth"].update(kind="fine_kernel", stage="optical_power",
+                                           centre="symmetric", pixel_scale_arcsec=.025)
+    observation = simulate(minimal_mapping, subhalo=None, noise_seed=None)
+    ax = plot_observation(observation, "expected")
+    assert ax.images[0].get_extent() == pytest.approx((-1.05, 1., -.975, 1.075))
+    ax = plot_kernel(observation.psfs.single, log=False)
+    assert ax.images[0].get_extent() == pytest.approx((-.0875, .0875, -.0875, .0875))
+
+
 def test_observation_plots_draw_current_arrays_and_expected_source_snr(plt, observation_product):
     observation = observation_product
     for current in (observation, observation.draw(71)):

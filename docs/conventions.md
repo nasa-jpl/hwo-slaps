@@ -104,12 +104,34 @@ model has no saturation, cosmic rays, interpixel capacitance or flat-field error
 
 ## Rendering and pixel sampling
 
-Light is evaluated on a grid oversampled by `over_sample_size`, binned to native
+By default light is evaluated on a grid oversampled by `over_sample_size`, binned to native
 pixels, and convolved with a PSF that is already integrated over a detector pixel.
 This discrete approximation does not average the PSF over the area of each emitting
 native pixel. Even light constant separately within each pixel can therefore have a
 discretization error. Increasing light oversampling refines the bins but cannot recover
 structure discarded before convolution.
+
+With `observation.rendering.kind: fine`, let $f$ be the convolution factor and
+$s$ the number of light rays per detector pixel side. For every light group,
+average $(s/f)^2$ rays in each cell. The resulting $I_j$ is a brightness in
+detected electrons per second per **native** pixel. The flux of cell $j$ is
+$F_j=I_j/f^2$. For detector pixel $p$ the linear response is
+
+$$
+D_p = \sum_j F_j \int_p P(x - x_j)\,d^2x.
+$$
+
+An optical power kernel represents $P$ integrated over one fine receiving cell.
+Convolve at spacing $1/f$ pixels and sum the $f^2$ receiving cells of each pixel.
+An effective PSF already represents the pixel integral. For detector index $p$
+and emitting cell index $j$ along either array axis, sample that table at offset
+$(p+1/2)f-(j+1/2)$ cells. Each emitting phase conserves flux over the finite
+support. A finite detector can still lose light beyond its edges.
+
+The detector centre is offset from the sky origin by `phase_yx` in native pixels.
+The ray grid and detector move together. No image interpolation is needed. The
+same response applies to both lens and source planes, using each group's own
+kernel. Signed derivative kernels keep their original scale.
 
 The emitting grid extends beyond the requested detector by the largest kernel half-width
 on each axis across the truth, model and light groups. Real lens and lensed-source light
@@ -127,16 +149,17 @@ In the calibration tests, numerical values below
 reference. The value is reported, not enforced. Some of the paper's test scenes exceed it, and
 small values do not guarantee small errors for every subhalo position. For a new kind of
 scene, check the response against a finer independent reference at fixed detector
-geometry. A convergent optical convolution before detector integration is a separate
-renderer capability. For an assessed group at `over_sample_size: 1`, this diagnostic
+geometry. The 0.063 calibration applies only to the tested native approximation.
+For an assessed group at `over_sample_size: 1`, this diagnostic
 is zero by construction and provides no constraint on unresolved within-pixel structure.
 
 ## Optics
 
-Optical PSFs are propagated from the pupil and wavefront with HCIPy and integrated over
-detector pixels. Kernels must have odd dimensions, and every wavelength must be sampled
-finely enough that the PSF is neither aliased nor under-sampled at the detector scale.
-Kernel files must be sampled at the detector pixel scale.
+HCIPy propagates optical PSFs from the pupil and wavefront. Each wavelength
+must meet the focal-period and intensity sampling checks. Native kernels have odd
+dimensions and detector pixel spacing. Fine optical powers use odd dimensions
+and cell spacing. [Fine effective PSFs](guide/psfs.md#fine-psf-files) have the
+same parity as the convolution factor on each axis.
 
 HCIPy optical kernels retain the focal-array row order: row 0 has the most negative
 focal *y*. When consumed as a detector kernel, whose row 0 has the largest detector
@@ -144,8 +167,9 @@ focal *y*. When consumed as a detector kernel, whose row 0 has the largest detec
 orientation is part of the optical-kernel convention; external kernel files use
 their supplied array orientation.
 
-Kernels are normalized to unit sum on their finite support. The fraction of the PSF's
-total power that lies inside the support is recorded as its captured fraction.
+On finite support the unit sum applies to a native kernel, an optical power kernel,
+or each emitting phase of an effective table. For HCIPy the recorded captured fraction
+is the power before normalization divided by sampled pupil power.
 
 For a chromatic PSF, each wavelength's kernel is normalized on its support before the
 photon-weighted sum. If wavelength $k$ captures a fraction $f_k$ of its power, this

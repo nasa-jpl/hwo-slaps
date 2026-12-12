@@ -110,7 +110,13 @@ class PreparedCase:
         return self._objectives[role]
 
 
+def _require_native(observation: Observation, config: EngineConfig) -> None:
+    if observation.geometry is not None or config.observation.rendering.factor > 1:
+        raise ValueError("nonlinear fitting does not support fine rendering or saved fine observations")
+
+
 def _check_inputs(prepared: PreparedForecast, trial: Halo, observation: Observation, fit: FitSpec) -> Any:
+    _require_native(observation, prepared._config)
     prepared.validate_identity()
     if observation.config_digest != prepared.record["config_digest"]:
         raise ValueError("simulate the observation from this PreparedForecast: configuration digests differ")
@@ -257,6 +263,7 @@ def _prepare_independent_case(observation: Observation, config: EngineConfig, ca
                               fit: FitSpec, use_jax: bool) -> PreparedCase:
     from ..fisher.psf_pair import bind_psfs, truth_provider, validate_psf_pair_files
 
+    _require_native(observation, config)
     if fit.h1 == "truth_anchor":
         raise ValueError("truth_anchor requires matched nonlinear validation")
     if config.scene.grid != observation.grid:
@@ -315,6 +322,7 @@ def fit_observation(observation: Observation, *, model: ConfigSource, mass_msun:
     the scene parameter patterns to hold fixed.
     """
     config = resolve_config(model)
+    _require_native(observation, config)
     candidate = _candidate(config, mass_msun, position_yx)
     return _run_case(lambda: _prepare_independent_case(observation, config, candidate, fit=fit,
                                                        use_jax=sampler.use_jax),
@@ -370,6 +378,7 @@ def validate_nonlinear(prepared: PreparedForecast, trial: Halo, observation: Obs
     -----
     The caller keeps ownership of the forecast preparation and any supplied session.
     """
+    _require_native(observation, prepared._config)
     return _run_case(lambda: prepare_case(prepared, trial, observation, fit=fit, use_jax=sampler.use_jax),
                      trial, observation, fit=fit, sampler=sampler, sampler_seed=sampler_seed,
                      output_dir=output_dir, refine=refine, session=session, forecast_reference=forecast_reference,

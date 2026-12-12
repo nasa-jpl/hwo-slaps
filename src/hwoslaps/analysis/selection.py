@@ -15,7 +15,6 @@ from ..config.checks import Boolean, ConfigError, Integer, Key, ListOf, Nullable
 from ..constants import ARCSEC_PER_RAD
 from ..fisher.data_space import annulus_mask
 from ..identity import text_digest
-from ..scene.spec import pixel_centres_yx
 
 if TYPE_CHECKING:
     from ..observation.observation import Observation
@@ -43,7 +42,7 @@ def electron_maps(observation: Observation) -> ElectronMaps:
 def aperture_mask(observation: Observation, *, centre_yx: tuple[float, float], radius_arcsec: float) -> np.ndarray:
     """Closed disc on the observation's pixel grid; an empty aperture raises."""
     radius = _positive(radius_arcsec, "radius_arcsec")
-    y, x = pixel_centres_yx(observation.grid.shape, observation.grid.pixel_scale_arcsec)
+    y, x = observation.pixel_centres_yx()
     return annulus_mask(y, x, centre_yx=centre_yx, inner_arcsec=0.0, outer_arcsec=radius)
 
 

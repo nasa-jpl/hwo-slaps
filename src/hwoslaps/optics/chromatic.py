@@ -16,7 +16,8 @@ from numpy.typing import ArrayLike
 
 from ..spectra.bandpass import Bandpass, bin_integrals
 from ..spectra.sed import SED
-from .kernels import DetectorPSF, PIXEL_SCALE_ATOL_ARCSEC
+from .fine import FinePSF
+from .kernels import DetectorPSF, PSFKernel, PIXEL_SCALE_ATOL_ARCSEC
 
 __all__ = ["NoSpectralResponse", "SpectralWeights", "effective_kernel", "sed_weights"]
 
@@ -91,16 +92,18 @@ def sed_weights(bandpass: Bandpass, sed: SED, wavelengths_m: ArrayLike) -> Spect
     return SpectralWeights(nodes, edges, rates, offset)
 
 
-def effective_kernel(kernels: Sequence[DetectorPSF], weights: SpectralWeights, pixel_scale_arcsec: float, *,
-                     source: Mapping[str, Any]) -> DetectorPSF:
+def effective_kernel(kernels: Sequence[PSFKernel], weights: SpectralWeights, pixel_scale_arcsec: float, *,
+                     source: Mapping[str, Any]) -> PSFKernel:
     """Combine the node kernels in order, preserving the exact one-node object."""
     nodes = tuple(kernels)
-    if len(nodes) != weights.rates.size or not nodes or not all(isinstance(node, DetectorPSF) for node in nodes):
+    if len(nodes) != weights.rates.size or not nodes or not all(isinstance(node, PSFKernel) for node in nodes):
         raise ValueError("one DetectorPSF is required per spectral node")
     if (isinstance(pixel_scale_arcsec, (bool, np.bool_)) or not isinstance(pixel_scale_arcsec, Real)
             or not np.isfinite(pixel_scale_arcsec) or pixel_scale_arcsec <= 0.0):
         raise ValueError("pixel_scale_arcsec must be positive and finite")
     for node in nodes:
+        if node.factor != nodes[0].factor or node.stage != nodes[0].stage:
+            raise ValueError("node kernels must share one PSF stage and rendering factor")
         if node.shape != nodes[0].shape or abs(node.pixel_scale_arcsec - pixel_scale_arcsec) > PIXEL_SCALE_ATOL_ARCSEC:
             raise ValueError("node kernels must share their support and requested angular sampling")
     if len(nodes) == 1:
@@ -111,4 +114,8 @@ def effective_kernel(kernels: Sequence[DetectorPSF], weights: SpectralWeights, p
         combined = combined + weight * node.kernel
     provenance = dict(source)
     provenance.update(kind="effective", captured_power_fraction=None)
+    if isinstance(nodes[0], FinePSF):
+        provenance.update(orientation=nodes[0].source["orientation"],
+                          nodes=[node.kernel_identity().to_mapping() for node in nodes])
+        return FinePSF(combined, pixel_scale_arcsec, provenance, nodes[0].factor, nodes[0].stage)
     return DetectorPSF.from_array(combined, pixel_scale_arcsec, normalize=False, source=provenance)

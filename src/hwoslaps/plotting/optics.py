@@ -9,13 +9,13 @@ import numpy as np
 from .axes import axes_or_new, pixel_extent
 
 if TYPE_CHECKING:
-    from ..optics.kernels import DetectorPSF
+    from ..optics.kernels import PSFKernel
     from ..optics.pupils import Pupil
 
 __all__ = ["plot_kernel", "plot_pupil"]
 
 
-def plot_kernel(psf: DetectorPSF, *, log: bool, ax=None) -> "Axes":
+def plot_kernel(psf: PSFKernel, *, log: bool, ax=None) -> "Axes":
     """Show the detector kernel with linear or logarithmic colour normalization.
 
     Kernel values are preserved, with no peak normalization or added floor.
@@ -34,11 +34,11 @@ def plot_kernel(psf: DetectorPSF, *, log: bool, ax=None) -> "Axes":
         options["norm"] = LogNorm(vmin=float(positive.min()), vmax=float(positive.max()))
         values = np.ma.masked_less_equal(values, 0)
     ax = axes_or_new(ax)
-    ax.imshow(values, origin="upper", extent=pixel_extent(psf.kernel.shape, psf.pixel_scale_arcsec),
+    ax.imshow(values, origin="upper", extent=pixel_extent(psf.kernel.shape, psf.pixel_scale_arcsec / psf.factor),
               interpolation="nearest", **options)
     ax.set_xlabel("x (arcsec)")
     ax.set_ylabel("y (arcsec)")
-    ax.set_title("Detector kernel")
+    ax.set_title("Detector kernel" if psf.factor == 1 else f"Fine {psf.stage} PSF")
     return ax
 
 

@@ -81,6 +81,32 @@ def test_preparation_reuse_is_neutral(tiny_batch_spec, tmp_path):
     _direct_forecasts(smaller, evicted)
 
 
+def test_fine_response_survives_frozen_resume_and_rejects_changed_inputs(tiny_batch_spec, tmp_path):
+    path = tmp_path / "effective.npy"
+    np.save(path, np.arange(1., 81.).reshape(8, 10))
+    spec = tiny_batch_spec(population=None, execution={"workers_per_device": 1},
+        simulate={"inject": True, "noise": True, "replicates": 1},
+        arms=[{"name": "fine", "overrides": {
+            "observation": {"rendering": {"kind": "fine", "factor": 2, "phase_yx": [.25, -.5]}},
+            "psf": {"truth": {"kind": "fine_kernel", "centre": "symmetric", "stage": "effective",
+                              "path": str(path), "pixel_scale_arcsec": .025}}}}])
+    root = tmp_path / "fine"
+    assert run_batch(spec, root).counts["completed"] == 2
+    frozen = read_yaml(root / "frozen_plan.yaml")
+    assert frozen["arms"][0]["rendering"] == {"operator": "fine_psf_then_detector_v1", "factor": 2,
+                                             "phase_yx": [.25, -.5]}
+    _direct_forecasts(spec, root)
+    result = open_batch(root)
+    obs, = result.observations("tiny", "fine")
+    assert obs.geometry.rendering.phase_yx == (.25, -.5)
+    assert obs.psfs.single.stage == "effective"
+    assert result.forecast("tiny", "fine").provenance["rendering"]["factor"] == 2
+    assert run_batch(spec, root, verify=True).counts["skipped"] == 2
+    np.save(path, np.ones((8, 10)))
+    with pytest.raises(BatchConflict):
+        run_batch(spec, root, verify=True)
+
+
 def test_resume_runs_only_missing_jobs_and_verifies_artifacts(tiny_batch_spec, tmp_path):
     spec = tiny_batch_spec()
     root = tmp_path / 'resumed'
